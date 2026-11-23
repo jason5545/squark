@@ -14,7 +14,9 @@
 #   tools/kk-build/build-kk.sh repro [dylib]            steamac's host reproductions (host/moltenvk/repro/run.sh,
 #                                                       REPRO_DRIVER=kosmickrisp: native Vulkan programs through
 #                                                       Homebrew's vulkan-loader, about a minute) on a staged
-#                                                       driver, default $KK/stage-<name>; log in $KK/work/repro.log
+#                                                       driver, default $KK/stage-<name> (the release build:
+#                                                       KK_NAME=rel), with the driver's default settings;
+#                                                       log in $KK/work/repro.log
 #
 # Layout (persistent, never /tmp):
 #   $KK            ~/GitHub/msfs-src/kk
@@ -38,6 +40,17 @@ work=$KK/work
 clc=$work/clc
 STEAMAC_TAG=${STEAMAC_TAG:-v1.9.14}
 steamac=$KK/steamac-$(printf %s "${STEAMAC_TAG#v}" | tr -d .)
+# The tag's patches, concatenated, sha256's first 8 hex digits (the "rev" in KOSMICKRISP.txt). prepare stops
+# when the downloaded patches differ, so a tag moved or recreated upstream cannot change the build without
+# notice. A tag not listed here stops prepare too, until its rev is added; STEAMAC_REV=<rev> checks against that
+# instead, STEAMAC_REV= (set, empty) skips the check.
+case $STEAMAC_TAG in
+	v1.9.14) rev_known=8b63e1f8 ;;
+	v1.9.7) rev_known=3f928d92 ;;
+	*) rev_known= ;;
+esac
+rev_given=${STEAMAC_REV+yes}
+STEAMAC_REV=${STEAMAC_REV-$rev_known}
 NAME=${KK_NAME:-dev}
 JOBS=${JOBS:-8}
 # Default size limit of Mesa's on-disk shader cache (~/.cache/mesa_shader_cache), built in as
@@ -58,8 +71,22 @@ fetch() {
 	echo "steamac $STEAMAC_TAG: $(ls "$steamac"/kosmickrisp/patches/*.patch | wc -l | tr -d ' ') patches in $steamac"
 }
 
+steamac_rev() { cat "$steamac"/kosmickrisp/patches/*.patch | shasum -a 256 | cut -c1-8; }
+
 prepare() {
 	[ -d "$steamac/kosmickrisp/patches" ] || fetch
+	rev=$(steamac_rev)
+	if [ -z "$STEAMAC_REV" ] && [ -z "$rev_given" ]; then
+		echo "steamac $STEAMAC_TAG is not in rev_known (its patches are revision $rev): add it to $0 once the" \
+			"patches are checked, or STEAMAC_REV= to go on unchecked; nothing applied" >&2
+		exit 1
+	elif [ -z "$STEAMAC_REV" ]; then
+		echo "steamac $STEAMAC_TAG patch revision $rev not checked (STEAMAC_REV= given)" >&2
+	elif [ "$rev" != "$STEAMAC_REV" ]; then
+		echo "steamac $STEAMAC_TAG patches in $steamac are revision $rev, expected $STEAMAC_REV: the tag changed upstream" \
+			"or the folder was edited; nothing applied" >&2
+		exit 1
+	fi
 	[ -d "$src/.git" ] || git clone -q --shared --no-checkout "$HOME/GitHub/mesa" "$src"
 	git -C "$src" checkout -q -f --detach "$MESA_COMMIT"
 	git -C "$src" clean -q -fdx
@@ -67,7 +94,7 @@ prepare() {
 		echo ">> applying $(basename "$p")"
 		git -C "$src" apply --whitespace=nowarn "$p"
 	done
-	echo "steamac patch revision $(cat "$steamac"/kosmickrisp/patches/*.patch | shasum -a 256 | cut -c1-8)"
+	echo "steamac patch revision $rev"
 }
 
 venv() {
@@ -161,18 +188,30 @@ stage() {
 }
 
 # steamac's run.sh finds the Vulkan headers and its work folder relative to the repository root, so it gets
-# a root of its own with links. MESA_KK_ENCODER_LOG=1: its metal-diagnostics case expects the encoder and
-# counter resolve logs our 0005 and 0016 turn off by default, and the script stops at the first failure.
+# a root of its own: its repro folder there holds a link to each of steamac's files. The run uses the driver's
+# defaults, as the simulator does, except metal-diagnostics.sh: that case expects the encoder and counter
+# resolve logs our 0005 and 0016 turn off by default (and run.sh stops at the first failure), so the root holds
+# a copy of it that sets MESA_KK_ENCODER_LOG=1 first. The copy lives in the same folder as the links, so the
+# paths it works out from its own location are the same as the original's.
 repro() {
 	dylib=${1:-$KK/stage-$NAME/libvulkan_kosmickrisp.dylib}
+	case $dylib in /*) ;; *) dylib=$PWD/$dylib ;; esac
+	[ -f "$dylib" ] || { echo "no driver at $dylib (a release build is staged in stage-rel: KK_NAME=rel $0 repro)" >&2; exit 1; }
 	[ -f "$steamac/moltenvk/repro/run.sh" ] || { echo "no repro in $steamac: run $0 fetch" >&2; exit 1; }
+	echo "repro: $dylib, sha256 $(shasum -a 256 "$dylib" | cut -c1-12)"
 	root=$steamac-repro
 	inc=$root/work/build/host-moltenvk/src/Package/Release/MoltenVK
-	mkdir -p "$root/host/moltenvk" "$inc"
-	ln -sfn "$steamac/moltenvk/repro" "$root/host/moltenvk/repro"
+	rdir=$root/host/moltenvk/repro
+	rm -rf "$rdir"
+	mkdir -p "$rdir" "$inc"
+	for f in "$steamac"/moltenvk/repro/*; do ln -s "$f" "$rdir/"; done
+	rm "$rdir/metal-diagnostics.sh"
+	{ sed -n 1p "$steamac/moltenvk/repro/metal-diagnostics.sh"; echo 'MESA_KK_ENCODER_LOG=1; export MESA_KK_ENCODER_LOG'
+		sed 1d "$steamac/moltenvk/repro/metal-diagnostics.sh"; } > "$rdir/metal-diagnostics.sh"
+	chmod +x "$rdir/metal-diagnostics.sh"
 	ln -sfn "$(brew --prefix vulkan-headers)/include" "$inc/include"
-	if (cd "$root" && MESA_KK_ENCODER_LOG=1 REPRO_DRIVER=kosmickrisp sh host/moltenvk/repro/run.sh "$dylib") > "$work/repro.log" 2>&1; then
-		echo "repro: $(grep -c '^OK' "$work/repro.log") OK, $(grep -c '^FAIL' "$work/repro.log") FAIL, $(grep -c -i '^skip' "$work/repro.log") skipped ($dylib)"
+	if (cd "$root" && unset MESA_KK_ENCODER_LOG MESA_KK_DEBUG && REPRO_DRIVER=kosmickrisp sh host/moltenvk/repro/run.sh "$dylib") > "$work/repro.log" 2>&1; then
+		echo "repro: $(grep -c '^OK' "$work/repro.log") OK, $(grep -c '^FAIL' "$work/repro.log") FAIL, $(grep -c -i '^skip' "$work/repro.log") skipped"
 	else
 		grep -v '^	' "$work/repro.log" | grep -v -e 'Metal API Validation Enabled' -e '^kk: ' | tail -5; exit 1
 	fi
