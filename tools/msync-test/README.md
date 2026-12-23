@@ -1,7 +1,7 @@
 # msync-test
 
-Tests for msync, the in-process synchronization Wine patches `wine-11.21-highball/0064`–`0069` in squark-app bring
-(records 25.72, 25.73). msync is on unless `WINEMSYNC=0`; `SQUARK_MSYNC_WAKE_ALL=1` makes it wake every
+Tests for msync, the in-process synchronization Wine patches `wine-11.21-highball/0064`–`0069` and `0075` in squark-app
+bring (records 25.72, 25.73, 25.89). msync is on unless `WINEMSYNC=0`; `SQUARK_MSYNC_WAKE_ALL=1` makes it wake every
 single-object waiter for each release again, as before `0069`.
 
 - `winetests.sh <runtime> <out> [on off]`: Wine's own tests from the prepared source tree's build folder,
@@ -35,6 +35,16 @@ single-object waiter for each release again, as before `0069`.
   per part and overall. A wake-one without handing the wake on fails it (`absorb` about half of the releases,
   the check phase in 3–18 of 20 rounds); in `absorb` for a mutex, "taken by the wait-all" counts every time
   that thread took the mutex while the gate was open to undo a miss.
+
+- `wakemany.c` → `build/wakemany.exe [seconds=6]`: lost wake-ups once a release of n wakes n sleepers and none when
+  nobody sleeps (Wine `0075`, records 25.89). `many`: 22 waiters of four kinds (INFINITE, wait-all with an open gate,
+  0–2 ms timeouts, alertable) and two threads releasing 1–24 units at a time; after every burst everything has to be
+  taken within 2 s without another release. `pingpong`: one releaser and one waiter, a million round trips aimed at
+  the moment the waiter goes to sleep. `mutex`, `manual`; `reuse`: a semaphore closed while threads sleep on it, its
+  shared memory slot taken by a new one with other sleepers; `kill`: sleepers terminated, then others. Run it with
+  `SQUARK_MSYNC_DIRECT_WAKES=1` too: `many-exit` found the missing hand-on of a wait-all thread that took its unit.
+  i386 `kernel32_test thread` stalls for 5 s (`thread.c:467`) in about one run of eleven, with 0075 and without (5 of
+  56 each).
 
 Build: `x86_64-w64-mingw32-gcc -O2 -Wall -o build/termwait.exe termwait.c` (and `waitall`, `wakepass`, and
 `i686-w64-mingw32-gcc` for `waitall32`). Run with `tools/hadron/run.sh <runtime> <throwaway prefix> <out> build/<exe> [args]`;

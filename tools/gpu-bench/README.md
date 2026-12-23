@@ -20,3 +20,10 @@
 - `accept-kk.sh <runtime> <prefix> <輸出>`：改 KosmicKrisp 之後的回歸：`tools/np-gfx` 的 d3d12test（背景模式，winwatch 盯著）、vktest，加上 vkrov N=1024（有／沒有 interlock，影像和 buffer）。vkrov 在 `~/GitHub/msfs-src/gpu-1105/vkrov`（`VKROV=` 可改）。
 
 Shader 是執行時用 Wine 內建的 d3dcompiler_47 編的 DXBC（SM 5），模擬器用的是 DXIL（SM 6，經 dxil-spirv）。兩條路的 constant buffer 都變成 Vulkan UBO、RT 都經 vkd3d-proton 建 image，所以量到的是同一段 KosmicKrisp 程式。
+
+## Metal 小程式（不經 Wine）
+
+用 `clang -O2 -fobjc-arc -Wno-unguarded-availability-new -framework Foundation -framework Metal -framework CoreGraphics -o build/<名稱> <名稱>.m` 編。
+
+- `submitcost [cbs=32] [frames=60] [heaps=0,1000,4000,16000] [kb=64] [enc=1] [render=0|1|2] [churn=0] [touch=0] [gpu_us=100]`：Metal 4 一次 commit 要花多少 CPU（紀錄 25.89）。模擬器裡 `IOGPUCommandQueueSubmitCommandBuffers` 佔半顆核心、單次停 6–12 ms。結論：每個 encoder 固定付一次（render 約 10 µs、compute 約 5 µs），跟常駐集合裡有幾個配置、每幀換掉幾個（`churn`）、分幾次 commit 都無關。
+- `tslist [cbs=130] [frames=60] [res=512] [work=200]`：每個 command list 前後各寫一個 timestamp，用 compute encoder（KosmicKrisp 現在的做法）、command buffer 層級、混用、不寫，各要多少（紀錄 25.89）。前三種 CPU 差不多，GPU 每幀最多差 0.45 ms；也驗 timestamp 的先後順序。

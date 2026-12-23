@@ -33,7 +33,7 @@
  *       returns; F must return the new value. The writer thread keeps storing data next to F all the while (JSC: the
  *       main thread repatches code it returns into, from C++ called by that code, while compiler threads write new
  *       code beside it). ROUNDS*50 calls.
- * Every case runs ROUNDS (default 200) times; ONLY=<n> runs case n alone. Output: one line per case with its stale calls, then
+ * Every case runs ROUNDS (default 200) times; ONLY=<n> runs case n alone; S9_SPIN=<n> delays S9's write (see s9_patch). Output: one line per case with its stale calls, then
  * "RESULT smcsub stale=<n> calls=<n>" (stale must be 0).
  */
 #include <windows.h>
@@ -69,7 +69,19 @@ static DWORD WINAPI writer(void *arg) {
 
 static unsigned char *volatile s9_fn;
 static volatile int s9_value;
+// S9_SPIN=<n>: up to n empty loop turns before the write, a different number each call: gives the writer thread's fault
+// time to land between the call and the write. With HB_FEX_MAPJIT=1 a new translation runs without a fault of its own,
+// so an erased unit is hardly ever entered and the test says little by itself: 0-5 stale calls of 10,000 without 0040
+// (3,000 otherwise). Run it there with ROUNDS=3000 and other load on the machine, next to the same run with
+// SQUARK_FEX_STALE_EXIT=0, which has to find some (records 25.89).
+static int s9_spin;
 static __attribute__((noinline)) void s9_patch(void) {
+  if (s9_spin) {
+    static unsigned seed = 1;
+    seed = seed * 1103515245u + 12345u;
+    for (volatile int n = (int)((seed >> 8) % (unsigned)s9_spin); n > 0; n--) {
+    }
+  }
   *(volatile int *)(s9_fn + 13) = ++s9_value;
 }
 
@@ -194,6 +206,9 @@ int main(void) {
   const char *env = getenv("ROUNDS");
   setvbuf(stdout, NULL, _IONBF, 0);
   const int rounds = env ? atoi(env) : 200;
+  if (getenv("S9_SPIN")) {
+    s9_spin = atoi(getenv("S9_SPIN"));
+  }
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   printf("page_size=%lu allocation_granularity=%lu rounds=%d\n", si.dwPageSize, si.dwAllocationGranularity, rounds);
