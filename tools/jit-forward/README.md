@@ -1,7 +1,7 @@
 # jit-forward
 
-Two x86-64 test programs for how the emulator (FEX) handles code a JIT engine is still writing. Build with `build.sh`
-(llvm-mingw), run with `tools/hadron/run.sh` under a runtime. Both put their code into a 1 GB read-write-execute
+Three x86-64 test programs for how the emulator (FEX) handles code a JIT engine is still writing. Build with `build.sh`
+(llvm-mingw), run with `tools/hadron/run.sh` under a runtime. All three put their code into a 1 GB read-write-execute
 reservation, which is what FEX takes for a JIT engine's code pool.
 
 **`jitforward.exe [sites=1300] [bytes=260] [rounds=3] [steady=4000] [stubs=1]`**: the first run of a large new function in
@@ -22,3 +22,20 @@ Run it after any change to how FEX invalidates, links or protects translated cod
 
 **Mind the prefix**: Wine loads FEX from the prefix's `system32`, so a prefix made under one runtime keeps testing that
 runtime's FEX.
+
+**`icaba.exe`**: a JavaScriptCore-like inline cache over 32 4 KB pages of a 1 GB pool: 256 sites each check a type, call a C
+`miss(i)` on mismatch (which rewrites the type immediate, the load displacement and the branch target), then load a field
+and store it to `out[]`. Values are distinct per site and field, and every step checks all 256 outputs and the exact miss
+count. A cycle starts unlinked and runs A (256 misses), A (0), B with another object without rewriting code (256, this is
+the stale-exit window), B (0), back to A (256), A (0), rewrites A->B->A without executing (0), writes the same bytes again
+(0), waits for 0052 settle (default 1150 ms; `ICABA_WAIT_MS`) while compiling small functions, runs A twice, then switches
+B/A after settle. T1 writes new six-byte functions into holes in the same 4 KB pages (`ICABA_T1=0` off, `ICABA_T1CALL=1`
+also executes a new function in a separate scratch area). `ICABA_SPIN` adds random delay in `miss` before the writes.
+
+With the simulator recipe (`HB_FEX_MAPJIT=1 HB_FEX_SMC_RETIRE=1 HB_FEX_SMC_SKIP_SAME=1 HB_FEX_SMC_HOT_MAXINST=64
+HB_FEX_VM_FASTPATH=1 HB_FEX_SMC_DEFER_CALLRET=1`): installed FEX 0053 (`bbe189ad`) passes default, `SQUARK_FEX_JITPOOL_COLD=0`,
+`QUIET_MS=5`, `QUIET_MS=600000`, T1 off, 50 cycles with `ICABA_WAIT_MS=0 ICABA_CYCLES=50` (64,000 misses). FEX 0050
+(`23adfb51`) also passes all steps but is much slower. With `FEX_PROFILESTATS=1`, one `-O1` run showed
+`SMCBlocksReinstated=756`, `SMCRetiredMisses=7675`, `SMCStoresUnchanged=12959`, `JITCount=2326`. Negative control
+`SQUARK_FEX_STALE_EXIT=0 ICABA_SPIN=20000` fails `firstB`/`settledB`; 50 cycles caught 24 bad outputs in 64,000 misses,
+while one long-spin run can pass, so treat it as a probabilistic sensitivity check.
