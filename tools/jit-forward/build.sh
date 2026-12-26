@@ -6,4 +6,5 @@ MINGW=${MINGW:-$HOME/GitHub/squark-app/scratch/downloads/llvm-mingw-20261006-ucr
 mkdir -p build
 for p in jitforward jitstress; do "$MINGW/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Wno-format -o build/$p.exe $p.c; done
 "$MINGW/bin/x86_64-w64-mingw32-clang" -O1 -Wall -Wno-format -o build/icaba.exe icaba.c
+"$MINGW/bin/x86_64-w64-mingw32-clang" -O1 -Wall -Wno-format -o build/shortunit.exe shortunit.c
 shasum -a 256 build/*.exe

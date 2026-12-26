@@ -39,3 +39,15 @@ HB_FEX_VM_FASTPATH=1 HB_FEX_SMC_DEFER_CALLRET=1`): installed FEX 0053 (`bbe189ad
 `SMCBlocksReinstated=756`, `SMCRetiredMisses=7675`, `SMCStoresUnchanged=12959`, `JITCount=2326`. Negative control
 `SQUARK_FEX_STALE_EXIT=0 ICABA_SPIN=20000` fails `firstB`/`settledB`; 50 cycles caught 24 bad outputs in 64,000 misses,
 while one long-spin run can pass, so treat it as a probabilistic sensitivity check.
+
+**`shortunit.exe`** (2026-12-26): boundary test for 0052 short units. One generated function per page
+of a 1 GB RWX pool; reads `SQUARK_FEX_JITPOOL_COLD_INST` (default 128), prepends NOPs so the unit
+limit cuts around flag setters and consumers (`cmp`/`test`/`add`/`sub` with `setcc`, `cmovcc`,
+`jcc`, `adc`/`sbb`), `ucomisd` with `setcc`/`jcc`, direct and indirect calls, a function spanning a
+branch to a slow path three pages ahead (data write retires it, re-execution reinstates, then code
+bytes are rewritten and restored), and an all-GPR/XMM state-preservation sweep across every
+instruction. Each case checks its own expected result. It prints `RESULT PASS/FAIL`; run it with
+`SQUARK_FEX_JITPOOL_COLD=0` as the reference. A deliberately broken FEX that stores zero instead
+of NZCV in `SpillStaticRegs` fails 40 flag checks at `COLD_INST=8` while COLD=0 passes, so the
+cut-point checks do detect lost flags. With 0077/0078 in Wine, `SHORTUNIT_READ6=1` reads address 6
+after the tests so the `squark-first:` event list shows the tests' own cold-compile events.
