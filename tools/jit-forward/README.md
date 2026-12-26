@@ -1,7 +1,7 @@
 # jit-forward
 
-Three x86-64 test programs for how the emulator (FEX) handles code a JIT engine is still writing. Build with `build.sh`
-(llvm-mingw), run with `tools/hadron/run.sh` under a runtime. All three put their code into a 1 GB read-write-execute
+x86-64 test programs for how the emulator (FEX) handles code a JIT engine is still writing. Build with `build.sh`
+(llvm-mingw), run with `tools/hadron/run.sh` under a runtime. They put their code into a 1 GB read-write-execute
 reservation, which is what FEX takes for a JIT engine's code pool.
 
 **`jitforward.exe [sites=1300] [bytes=260] [rounds=3] [steady=4000] [stubs=1]`**: the first run of a large new function in
@@ -51,3 +51,23 @@ instruction. Each case checks its own expected result. It prints `RESULT PASS/FA
 of NZCV in `SpillStaticRegs` fails 40 flag checks at `COLD_INST=8` while COLD=0 passes, so the
 cut-point checks do detect lost flags. With 0077/0078 in Wine, `SHORTUNIT_READ6=1` reads address 6
 after the tests so the `squark-first:` event list shows the tests' own cold-compile events.
+
+**`coldreplay.exe`** (2026-12-26): time-limited replay of the 12/26 13:25 world-map crash order for FEX 0052/0053/0047.
+Each cycle uses a fresh outer and inner 4 KB page of a 1 GB RWX pool. On the outer page `O` has a mutable `mov r8d,imm32`,
+calls inner `I` and its call return point `Ro` is a live entry (a `prime_Ro` stub jumps to `Ro`), so `O`'s cold short unit
+joins `Ro` at the call; `S` and `C` (the latter with a mutable immediate) and a new entry `N` are separately compiled on
+the same page. On the inner page `I` is `fill` NOPs, `add rcx,0x50; call helper`; the call return `Ri` is a live entry
+(a `prime_Ri` stub jumps to `Ri`), so `I` joins `Ri`; `Ri` is `add rax,7; ret` and `helper` is `mov rax,rcx; add
+rax,0x1000; ret`. The driver writes `O`'s and `C`'s immediates: a write fault retires the outer page. Re-entry then
+mixes reinstatement and cold compiles (`S` reinstated, `C` cold-compiled, `prime_Ro`/`Ro` reinstated, `O` cold-compiled
+and joining live `Ro` again, `N` cold-compiled) and calls the same `I`/`Ri`/`helper` translation again with another
+parameter. Every step checks its expected value and the run stops at the first failure. The fill counts (21 values at
+`fill` = 0, 8, 24, 64, 96, 118, 120, 122-136, 160, 255; `call` is instruction `fill+2`) sweep the default 128-instruction
+short-unit boundary around `add rcx`/`call helper`. Env: `REPLAY_SECONDS` (30), `REPLAY_MAX_CYCLES` / `REPLAY_ONLY_CYCLES`
+(0 = until time or pages), `REPLAY_VERBOSE=1`, `REPLAY_READ6=1` (read address 6 after the summary so Wine 0078 prints
+FEX's recent events). With the simulator recipe (including `HB_FEX_SMC_DEFER_CALLRET=1`) and the installed 0078 runtime
+(ntdll `794a36a4…`, xtajit64 `87d2e6ae…`), 9 runs of 65,536 cycles each (131,072 pages, 4.5-4.9 s; 5 default, 2
+`SQUARK_FEX_JITPOOL_COLD=0`, 2 `QUIET_MS=5`) passed: 589,824 cycles, 5,898,240 checks, 0 failures. One `REPLAY_ONLY_CYCLES=1
+REPLAY_READ6=1` run showed the order in `squark-first:` events: cold-compile `prime_Ro`, `Ro`, `prime_Ri`, `Ri`, `I`,
+`helper`, `S`, `C`, `O`; write + retire the outer page; reinstate `S`; cold-compile `C`; reinstate `prime_Ro`/`Ro`;
+cold-compile `O`; cold-compile `N` (`status=checked blocks=181 hashed=181 mismatches=0`).
