@@ -71,3 +71,22 @@ FEX's recent events). With the simulator recipe (including `HB_FEX_SMC_DEFER_CAL
 REPLAY_READ6=1` run showed the order in `squark-first:` events: cold-compile `prime_Ro`, `Ro`, `prime_Ri`, `Ri`, `I`,
 `helper`, `S`, `C`, `O`; write + retire the outer page; reinstate `S`; cold-compile `C`; reinstate `prime_Ro`/`Ro`;
 cold-compile `O`; cold-compile `N` (`status=checked blocks=181 hashed=181 mismatches=0`).
+
+**`coldreplay2.exe`** (2026-12-26): v2 of coldreplay with the five shapes requested after the first replay passed.
+Each cycle's variant is (cycle % 252): fill (same 21 values), Ri live entry or decoded inside I's unit (after `prime_Ri`
+is called or not), helper write mode (0 none; 1 writes O's pre-call `mov r8d,imm32` to 2; 2 writes Ro's post-return
+`add rax,imm32` to 0x300 while helper runs inside O and I frames); slow mode 0/1 writes only the neighbour page of P's
+slow path (`test ecx,1; jnz slow`, slow path `mov rax,rcx; add rax,0x2222; ret` on the next page) with a data byte or
+the slow immediate 0x2223. A separate outer-page chain F pushes RBX/RSI/RDI/R12/R13, stores RCX in a stack slot, sets
+them and does `cmp rcx,rdx` after 13 instructions and 4 NOPs, then falls through to live entry L (primed by `prime_L`);
+L does `setl al`, sums the callee-saved registers, the stack slot and the 0/1 flag, restores and returns. After the main
+loop the last 64 cycles' pages (outer/inner/neighbour) are retained, waited for `SQUARK_FEX_JITPOOL_QUIET_MS` (default
+1000 ms) plus 100 ms and churned with fresh compiles (`REPLAY_CHURN_MS`, default 1500 ms), then S/C/I/N/O/F/P are
+re-run on them with fresh parameters. Env also has `REPLAY_CHURN_MS`. With the simulator recipe and the installed 0078
+runtime: the adviser's fixed matrix (`COLD_INST` 4, 8, 16, 128 and `COLD=0`, 4096 cycles each, 71,530 checks each)
+passed, 357,650 checks; a 64-cycle default run with the settle pass passed (1,642 checks; `QUIET_MS=5` diagnostic
+showed `settle` events and `status=checked blocks=954 hashed=954 mismatches=0`). On v1: `COLD_INST=1..8` with 2,100
+cycles each passed (168,000 checks); `SQUARK_FEX_TEST_SKIP_INVALIDATE=1` failed as intended (3 checks at `c_recold`,
+`o_post`, `o_post2`, in v1 and v2); `FEX_PROFILESTATS=1` with 2,100 cycles showed `AccumulatedJITInstructions`
+310,433 with `SQUARK_FEX_JITPOOL_JOIN=1` and 333,333 with `JOIN=0` (compiles 26,271 vs 28,471), confirming the joined
+return path runs. Records: `squark-private/records/logs/notproton-log.md` 26.03.

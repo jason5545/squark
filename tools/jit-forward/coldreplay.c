@@ -17,7 +17,7 @@
  *
  * Env: REPLAY_SECONDS (30), REPLAY_MAX_CYCLES (0 = until the time or pages limit), REPLAY_ONLY_CYCLES,
  * REPLAY_VERBOSE=1, REPLAY_READ6=1 (after the summary read address 6 so Wine 0078 prints FEX's
- * recent events). The default sequence of inner NOP counts sweeps the 128-instruction short-unit
+ * recent events), HOLD_END=<ms> (sleep before exiting, to copy FEX's live stats file). The default sequence of inner NOP counts sweeps the 128-instruction short-unit
  * boundary and the call return that joins a live entry.
  * Prints SUMMARY and RESULT PASS/FAIL. */
 #include <windows.h>
@@ -217,6 +217,10 @@ int main(void)
     if (getenv("REPLAY_READ6") && getenv("REPLAY_READ6")[0] == '1') {
         printf("FAULTING\n");
         *(volatile unsigned char *)6;
+    }
+    if ((e = getenv("HOLD_END")) && e[0]) {
+        printf("HOLD\n");
+        Sleep((DWORD)atoi(e));
     }
     return failures ? 1 : 0;
 }
