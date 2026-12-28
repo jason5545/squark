@@ -15,6 +15,7 @@
 | `vkd3d-proton/0005-…` | 接在 0004 後面。模擬器重複指定相同的 RTV／DSV 時，符合條件就沿用目前的 render pass。`VKD3D_SQUARK_OM_REUSE=0` 關閉，重播程式要用 `=1` 開啟。用 0003 普查的 `OM_REUSED` 查看實際略過次數。 |
 | `vkd3d-proton/0006-…` | 接在 0005 後面 | 搭配 KK 0021，符合條件的資源描述元由 vkd3d 直接複製。0023 與 0007 起，模擬器預設開啟。 |
 | `vkd3d-proton/0007-…` | 接在 0006 後面 | 配合 Squark Wine 0080，同步送出資源表偏移和直接索引繪製。模擬器預設啟用這項與直接複製。 |
+| `vkd3d-proton/0008-…` | 接在 0007 後面 | 配合 KK 0021 的主機映射，直接寫入非空 CBV 的描述元，省去 `vkUpdateDescriptorSets`。`VKD3D_SQUARK_CREATE_CBV=1` 開啟，預設關閉；映射或版面不符時走原路徑。 |
 
 | `notproton/0001-…` | NotProton `4df944f`（上游 main，11/3） | 把 payload 的 `steamac/`（`tools/np-build/build-notproton.sh` 收進去）寫進 FEX runner 並驗證（`SteamacOverlay.swift`）；圖形後端多一個「vkd3d-proton + KosmicKrisp」（`CX_GRAPHICS_BACKEND=vkd3d`）；其他 FEX 遊戲的 Vulkan 經 loader 照舊走 MoltenVK；元件換了就讓 prefix 重跑 wine.inf；關掉 Sparkle 自動更新。等於 fork `jason5545/NotProton-steamac` 分支 `steamac` 的 `227fd2f` |
 
@@ -25,6 +26,14 @@
 預設只對 `FlightSimulator2024.exe` 開啟。每次都重新讀取描述元，核對資源、view、格式、尺寸、層數、取樣數及深度與模板的寫入權限。範圍限於單次取樣、VS＋PS、轉譯時兩個階段都沒有對應 UAV 的管線。舊快取缺少記號、直接索引 descriptor heap、模板測試、深度寫入、待處理的查詢或複製等都保留原路徑。已合併的 pass 切到不符合條件的圖形管線時先結束。沒有放寬其他同步規則。
 
 `tools/d3d-build/test-om-reuse.py <vkd3d-proton 原始碼目錄>` 取出實際判斷函式在主機測試。換 ARM64EC DLL 後一併重建 FEX 0043 的函式名單，讓 d3d12core 的時間戳、程式碼大小及函式位址對得上。
+
+### vkd3d-proton 0008 的 CBV 直接建立
+
+`VKD3D_SQUARK_CREATE_CBV=1` 開啟，預設關閉；必須同時有 KK 0021 的主機映射（模擬器在 0007 起預設開啟 `VKD3D_SQUARK_HOST_COPY`）。只處理非空、大小對齊的 CBV。沿用 KK 主機映射的私契：buffer 描述元是 16 位元組 `{u64 base_addr, u32 size, u32 zero}`，split mutable 的 sibling 是 32 位元組的零（null uniform texel buffer）。vkd3d 把 `BufferLocation` 與 vkd3d 算出的 clamp 後 range 直接寫進目的描述元槽，`d.view`、`d.types` 的中繼資料仍照原路徑填寫。split 時 raw 槽的 stride 至少 16、typed sibling 槽至少 32，且兩者都有映射；不符合或缺少映射就回到原本的 `vkUpdateDescriptorSets`，空位址維持原本的 null 描述元模板。
+
+描述元內容只由位址與 clamp 後 range 決定，與 `resource` 物件無關，所以資源釋放或位址重用時每次都直接算出正確內容，不需要快取。先前試過每執行緒 8 筆 LRU 的位元組快取（四幀共 231,541 次 CBV、命中 160,886 次，69.48%），但 CPU 對照 0/13 輪較快、反而增加成本，因此定案改成直接寫入；四幀同序列換算 231,541 次全部直接寫入、0 次 `vkUpdateDescriptorSets`。
+
+`python3 tools/d3d-build/test-cbv-create.py <已建置 Mesa build> [--capture <GFXR JSONL> --bench]` 取出 vkd3d 實際的 `d3d12_desc_create_cbv` 和 KK 實際的描述元寫入，在 CPU 上以模擬裝置、heap、資源比對開關兩組的負載與中繼資料。可涵蓋空值、未對齊、零位址、分裂與單一描述元集、缺映射 fallback、資源大小 clamp 與位址重用。計時只算這段 CPU 路徑，不含 Wine、FEX、Metal 或 GPU。
 
 ## kk/
 

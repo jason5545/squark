@@ -1,0 +1,167 @@
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 00e3dc34..063423d4 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -2679,6 +2679,13 @@ static bool vkd3d_squark_graphics_option(const char *name)
+     return vkd3d_get_program_name(app) && !ascii_strcasecmp(app, "FlightSimulator2024.exe");
+ }
+ 
++static bool vkd3d_squark_opt_in(const char *name)
++{
++    char option[16];
++
++    return vkd3d_get_env_var(name, option, sizeof(option)) && !strcmp(option, "1");
++}
++
+ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
+         const struct vkd3d_device_create_info *create_info,
+         uint32_t *device_extension_count, bool *user_extension_supported)
+@@ -10042,6 +10049,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     device->vk_info.extension_names = NULL;
+ 
+     device->squark_om_reuse = vkd3d_squark_om_enabled();
++    device->squark_create_cbv = vkd3d_squark_opt_in("VKD3D_SQUARK_CREATE_CBV");
+     device->adapter_luid = create_info->adapter_luid;
+     device->removed_reason = S_OK;
+ 
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index ed050123..1b555346 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5770,6 +5770,18 @@ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+             d.payload + device->bindless_state.descriptor_buffer_packed_raw_buffer_offset));
+ }
+ 
++/* Squark: direct CBV creation in KK's host-mapped descriptor memory. The
++ * private host mapping contract uses a 16-byte buffer descriptor
++ * {u64 base_addr, u32 size, u32 zero}; a split mutable CBV sibling is a
++ * null uniform texel buffer descriptor of 32 zero bytes. */
++struct vkd3d_squark_buffer_descriptor
++{
++    uint64_t base_addr;
++    uint32_t size;
++    uint32_t zero;
++};
++STATIC_ASSERT(sizeof(struct vkd3d_squark_buffer_descriptor) == 16);
++
+ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
+ {
+@@ -5782,7 +5794,10 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+     VkDescriptorType vk_descriptor_type;
+     VkWriteDescriptorSet vk_writes[2];
+     VkDescriptorGetInfoEXT get_info;
++    struct vkd3d_descriptor_binding typed_binding;
+     uint32_t vk_write_count = 0;
++    uint32_t squark_cbv_range = 0;
++    bool squark_direct_cbv = false;
+     struct d3d12_desc_split d;
+     void *payload;
+ 
+@@ -5855,12 +5870,31 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+     }
+     else
+     {
++        const bool split = !!(device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_TYPE_SPLIT_RAW_TYPED);
++
+         resource = vkd3d_va_map_deref(&device->memory_allocator.va_map, desc->BufferLocation);
+         descriptor_info.buffer.buffer = resource->vk_buffer;
+         descriptor_info.buffer.offset = desc->BufferLocation - resource->va;
+         descriptor_info.buffer.range = min(desc->SizeInBytes, resource->size - descriptor_info.buffer.offset);
++        squark_cbv_range = descriptor_info.buffer.range;
++
++        if (device->squark_create_cbv && d.heap->sets[binding.set].mapped_set &&
++                d.heap->sets[binding.set].stride >= 16)
++        {
++            if (!split)
++                squark_direct_cbv = true;
++            else
++            {
++                info_index = VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED;
++                typed_binding = vkd3d_bindless_state_binding_from_info_index(&device->bindless_state, info_index);
++                if (d.heap->sets[typed_binding.set].mapped_set &&
++                        d.heap->sets[typed_binding.set].stride >= 32)
++                    squark_direct_cbv = true;
++            }
++        }
+ 
+-        vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, binding, vk_descriptor_type, &descriptor_info);
++        if (!squark_direct_cbv)
++            vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, binding, vk_descriptor_type, &descriptor_info);
+     }
+ 
+     /* Clear out sibling typed descriptor if appropriate.
+@@ -5869,30 +5903,50 @@ void d3d12_desc_create_cbv(vkd3d_cpu_descriptor_va_t desc_va,
+     {
+         /* The NULL descriptor template for non-embedded is too messy to invoke here. */
+         info_index = VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED;
+-        binding = vkd3d_bindless_state_binding_from_info_index(&device->bindless_state, info_index);
++        typed_binding = vkd3d_bindless_state_binding_from_info_index(&device->bindless_state, info_index);
+         d.types->set_info_mask |= 1u << info_index;
+ 
+         if (d3d12_device_uses_descriptor_buffers(device))
+         {
+             get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+             get_info.data.pUniformTexelBuffer = NULL;
+-            payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, binding.set, d.offset);
++            payload = d3d12_descriptor_heap_get_mapped_payload(d.heap, typed_binding.set, d.offset);
+             VK_CALL(vkGetDescriptorEXT(device->vk_device, &get_info,
+                     device->device_info.descriptor_buffer_properties.robustUniformTexelBufferDescriptorSize,
+                     payload));
+         }
++        else if (squark_direct_cbv)
++        {
++            size_t stride = d.heap->sets[typed_binding.set].stride;
++            memset((uint8_t *)d.heap->sets[typed_binding.set].mapped_set + (size_t)d.offset * stride,
++                    0, 32);
++        }
+         else
+         {
+             null_descriptor_info.buffer.buffer = VK_NULL_HANDLE;
+             null_descriptor_info.buffer.offset = 0;
+             null_descriptor_info.buffer.range = VK_WHOLE_SIZE;
+-            vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, binding,
++            vkd3d_init_write_descriptor_set(&vk_writes[vk_write_count++], &d, typed_binding,
+                     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, &null_descriptor_info);
+         }
+     }
+     else
+         d.view->info.buffer.flags |= VKD3D_DESCRIPTOR_FLAG_SINGLE_DESCRIPTOR;
+ 
++    if (squark_direct_cbv)
++    {
++        const struct vkd3d_squark_buffer_descriptor squark_descriptor = {
++            .base_addr = desc->BufferLocation,
++            .size = squark_cbv_range,
++            .zero = 0,
++        };
++        size_t stride = d.heap->sets[binding.set].stride;
++
++        memcpy((uint8_t *)d.heap->sets[binding.set].mapped_set + (size_t)d.offset * stride,
++                &squark_descriptor, sizeof(squark_descriptor));
++        SQUARK_CENSUS(CBV_DIRECT, 1);
++    }
++
+ #ifdef VKD3D_ENABLE_DESCRIPTOR_QA
+     if (vkd3d_config_flags & VKD3D_CONFIG_FLAG_INSTRUCTION_QA_CHECKS)
+     {
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index ab71d622..04ac14d4 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -5334,6 +5334,7 @@ struct d3d12_device
+ 
+     struct vkd3d_instance *vkd3d_instance;
+     bool squark_om_reuse;
++    bool squark_create_cbv;
+ 
+     IUnknown *parent;
+     LUID adapter_luid;
+@@ -6702,6 +6703,7 @@ static inline void vkd3d_mapped_memory_range_align(const struct d3d12_device *de
+     X(CREATE_RTV) X(CREATE_DSV) X(CREATE_SRV) X(CREATE_UAV) X(CREATE_CBV) X(CREATE_SAMPLER) \
+     X(COPY_DESCRIPTORS) X(COPY_DESCRIPTORS_SIMPLE) \
+     X(HOST_COPY_SETS) X(HOST_COPY_SLOTS) X(COPY_UPDATE_CALLS) \
++    X(CBV_DIRECT) \
+     X(MAKE_RESIDENT) X(ENQUEUE_MAKE_RESIDENT) X(EVICT) X(SET_RESIDENCY_PRIORITY) \
+     X(CREATE_SHARED_HANDLE) X(OPEN_SHARED_HANDLE) \
+     X(CREATE_SWAPCHAIN) X(SWAPCHAIN_CHANGE_PROPERTIES) X(SET_FRAME_LATENCY) X(GET_FRAME_LATENCY_EVENT) \
