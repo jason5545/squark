@@ -1,0 +1,46 @@
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 063423d4..853f7ae9 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -2678,15 +2678,8 @@ static bool vkd3d_squark_graphics_option(const char *name)
+         return !strcmp(option, "1");
+     return vkd3d_get_program_name(app) && !ascii_strcasecmp(app, "FlightSimulator2024.exe");
+ }
+
+-static bool vkd3d_squark_opt_in(const char *name)
+-{
+-    char option[16];
+-
+-    return vkd3d_get_env_var(name, option, sizeof(option)) && !strcmp(option, "1");
+-}
+-
+ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
+         const struct vkd3d_device_create_info *create_info,
+         uint32_t *device_extension_count, bool *user_extension_supported)
+ {
+@@ -3694,8 +3687,15 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
+     }
+
+     device->vk_device = vk_device;
+
++    /* Direct writes require KK's host-mapped descriptor representation.
++     * Per-heap checks still handle unavailable mappings and split bindings. */
++    device->squark_create_cbv = device->vk_info.VALVE_descriptor_set_host_mapping &&
++            device->device_info.descriptor_set_host_mapping_features.descriptorSetHostMapping &&
++            !strcmp(device->device_info.vulkan_1_2_properties.driverName, "KosmicKrisp") &&
++            vkd3d_squark_graphics_option("VKD3D_SQUARK_CREATE_CBV");
++
+ #ifndef VKD3D_ENABLE_PROFILING
+     if (!strcmp(device->device_info.vulkan_1_2_properties.driverName, "KosmicKrisp") &&
+             vkd3d_squark_graphics_option("VKD3D_SQUARK_PUSH_DRAW"))
+         device->vk_procs.vkCmdPushDrawIndexedSQUARK1 =
+@@ -10048,9 +10048,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     device->vk_info.extension_count = 0;
+     device->vk_info.extension_names = NULL;
+
+     device->squark_om_reuse = vkd3d_squark_om_enabled();
+-    device->squark_create_cbv = vkd3d_squark_opt_in("VKD3D_SQUARK_CREATE_CBV");
+     device->adapter_luid = create_info->adapter_luid;
+     device->removed_reason = S_OK;
+
+     device->vk_device = VK_NULL_HANDLE;
