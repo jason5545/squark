@@ -1,0 +1,439 @@
+kk: recycle dedicated scratch for direct vertex and tessellation output
+
+One large heap per output made command buffer recycling serialize with
+Metal residency commits. Suballocate large GPU-only draw scratch from
+2 MiB blocks, each private to one recording until reset or destruction.
+Keep a bounded device-wide list of idle blocks in the residency set.
+Leave all submit, re-record and completion ordering unchanged. Other BOs,
+small allocations and requests over 1 MiB retain the original path.
+
+Default on for FlightSimulator2024.exe with vkd3d only. Override with
+SQUARK_KK_DRAW_CACHE=0 or 1. Applies after 0026.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -42,17 +42,23 @@
+ #endif
+
+    size_B = align64(size_B, minimum_alignment);
+-   mtl_heap *handle =
+-      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS, sparse);
+-   if (handle == NULL) {
+-      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+-      goto fail_heap;
+-   }
++   mtl_heap *handle;
++   mtl_buffer *map;
++   for (unsigned attempt = 0; ; attempt++) {
++      handle =
++         mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS, sparse);
++      map = handle ? mtl_new_buffer_with_length(handle, size_B, 0u) : NULL;
++      if (map)
++         break;
++      if (handle)
++         mtl_release(handle);
+
+-   mtl_buffer *map = mtl_new_buffer_with_length(handle, size_B, 0u);
+-   if (map == NULL) {
+-      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+-      goto fail_map;
++      /* An idle draw block must not prevent other BOs from being
++       * allocated. Publish removals before retrying, outside the cache
++       * lock. Never retry indefinitely if other recordings return BOs. */
++      if (attempt || !dev->draw_cache.limit_B || !kk_draw_cache_trim(dev))
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++      kk_device_make_resources_resident(dev);
+    }
+
+    struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
+@@ -75,9 +81,7 @@
+
+ fail_alloc:
+    mtl_release(map);
+-fail_map:
+    mtl_release(handle);
+-fail_heap:
+    return result;
+ }
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -26,6 +26,8 @@
+    /* map was imported from a host pointer; mtl_handle, if set, is a private
+     * heap that only backs tiled images */
+    bool host_import;
++   /* Only for dedicated draw scratch. Owned by one recording or the cache. */
++   struct kk_bo *draw_next;
+ };
+
+ struct kk_ptr {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -59,6 +59,109 @@
+    util_dynarray_clear(&cmd->metal.cmd_bufs);
+ }
+
++/* Direct vertex and tessellation output is GPU scratch, like the small
++ * allocations already packed into the uploader. Give each recording its own
++ * blocks. Never share a block with another recording, even on the same queue.
++ * Only finished recordings return blocks, at the old BO destruction point.
++ * The cache owns the heap and its residency entry together. Never call into
++ * Metal, the allocator or the residency set with the cache mutex held. */
++#define KK_DRAW_BLOCK_B (2u << 20)
++
++static void
++kk_draw_blocks_destroy(struct kk_device *dev, struct kk_bo *bo)
++{
++   while (bo) {
++      struct kk_bo *next = bo->draw_next;
++      kk_destroy_bo(dev, bo);
++      bo = next;
++   }
++}
++
++bool
++kk_draw_cache_trim(struct kk_device *dev)
++{
++   struct kk_draw_cache *cache = &dev->draw_cache;
++   simple_mtx_lock(&cache->mutex);
++   struct kk_bo *idle = cache->free;
++   const bool reclaimed = idle != NULL;
++   cache->free = NULL;
++   cache->free_B = 0;
++   simple_mtx_unlock(&cache->mutex);
++   kk_draw_blocks_destroy(dev, idle);
++   return reclaimed;
++}
++
++static void
++kk_draw_release(struct kk_device *dev, struct kk_cmd_buffer *cmd)
++{
++   struct kk_bo *bo = cmd->draw_blocks;
++   if (!bo)
++      return;
++
++   cmd->draw_blocks = NULL;
++   cmd->draw_offset = 0;
++   struct kk_draw_cache *cache = &dev->draw_cache;
++   simple_mtx_lock(&cache->mutex);
++   assert(cache->active_blocks >= cmd->draw_count);
++   cache->active_blocks -= cmd->draw_count;
++   cmd->draw_count = 0;
++   while (bo && bo->size_B <= cache->limit_B - cache->free_B) {
++      struct kk_bo *next = bo->draw_next;
++      bo->draw_next = cache->free;
++      cache->free = bo;
++      cache->free_B += bo->size_B;
++      bo = next;
++   }
++   simple_mtx_unlock(&cache->mutex);
++   kk_draw_blocks_destroy(dev, bo);
++}
++
++uint64_t
++kk_draw_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_draw_cache *cache = &dev->draw_cache;
++   if (size_B <= KK_CMD_BO_SIZE || size_B > KK_DRAW_BLOCK_B / 2 ||
++       cache->limit_B < KK_DRAW_BLOCK_B)
++      return kk_pool_alloc(cmd, size_B, 4).gpu;
++
++   if (!cmd->draw_blocks || size_B > KK_DRAW_BLOCK_B - cmd->draw_offset) {
++      simple_mtx_lock(&cache->mutex);
++      /* Bound amplification even for thousands of recordings with a
++       * single small request each. Beyond three idle budgets stick to
++       * exact-sized BOs. Reserve before dropping the lock. */
++      if (cache->active_blocks >= 3 * cache->limit_B / KK_DRAW_BLOCK_B) {
++         simple_mtx_unlock(&cache->mutex);
++         return kk_pool_alloc(cmd, size_B, 4).gpu;
++      }
++      cache->active_blocks++;
++      struct kk_bo *bo = cache->free;
++      if (bo) {
++         cache->free = bo->draw_next;
++         cache->free_B -= bo->size_B;
++      }
++      simple_mtx_unlock(&cache->mutex);
++
++      /* On a failed block allocation try just the original request. */
++      if (!bo && kk_alloc_bo(dev, &cmd->vk.base, KK_DRAW_BLOCK_B, 256, &bo) !=
++                    VK_SUCCESS) {
++         simple_mtx_lock(&cache->mutex);
++         cache->active_blocks--;
++         simple_mtx_unlock(&cache->mutex);
++         return kk_pool_alloc(cmd, size_B, 4).gpu;
++      }
++
++      cmd->draw_count++;
++      bo->draw_next = cmd->draw_blocks;
++      cmd->draw_blocks = bo;
++      cmd->draw_offset = 0;
++   }
++
++   const uint64_t gpu = cmd->draw_blocks->gpu + cmd->draw_offset;
++   cmd->draw_offset += align(size_B, 256);
++   return gpu;
++}
++
+ static void
+ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+ {
+@@ -69,6 +172,7 @@
+    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+
+    kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
++   kk_draw_release(dev, cmd);
+
+    /* Release all BOs used as descriptor buffers for submissions */
+    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
+@@ -142,6 +246,8 @@
+    }
+    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo)
+       large_bytes += (*bo)->size_B;
++   for (struct kk_bo *bo = cmd->draw_blocks; bo; bo = bo->draw_next)
++      large_bytes += bo->size_B;
+    uint64_t residency_bytes, residency_count;
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_get_usage(dev->residency_set.handle, &residency_bytes,
+@@ -165,7 +271,8 @@
+              util_dynarray_num_elements(&cmd->metal.cmd_bufs,
+                                           mtl_command_buffer *),
+              upload_bos, upload_bytes,
+-             util_dynarray_num_elements(&cmd->large_bos, struct kk_bo *),
++             cmd->draw_count +
++                util_dynarray_num_elements(&cmd->large_bos, struct kk_bo *),
+              large_bytes, pool->num_free_bos,
+              util_dynarray_num_elements(&pool->metal.free_allocators,
+                                           mtl_command_allocator *),
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -364,6 +364,10 @@
+
+    struct kk_uploader uploader;
+
++   /* Dedicated VS/TCS scratch. Only the head has space for new draws. */
++   struct kk_bo *draw_blocks;
++   uint32_t draw_offset, draw_count;
++
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+
+@@ -460,6 +464,8 @@
+ void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
+                                const VkRenderingInfo *pRenderingInfo);
+
++uint64_t kk_draw_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B);
++
+ struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
+                             uint32_t alignment);
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1089,7 +1089,8 @@
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+    size_t size = KK_HEAP_SIZE_B;
+-   kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap);
++   if (kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->heap) != VK_SUCCESS)
++      return;
+
+    struct poly_heap *map = (struct poly_heap *)dev->heap->cpu;
+
+@@ -1107,6 +1108,10 @@
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+
+    util_call_once_data(&dev->heap_init_once, kk_init_heap, cmd);
++   if (!dev->heap) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return 0;
++   }
+
+    /* Other work ends the render encoder first: its draws are done with what
+     * the heap holds (cs_end), allocations from here on are for the next one.
+@@ -1131,6 +1136,8 @@
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    uint64_t heap = kk_heap(cmd, pre_gfx);
++   if (!heap)
++      return (struct kk_addr_range){0};
+
+    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
+    return (struct kk_addr_range){
+@@ -1192,6 +1199,15 @@
+    struct kk_addr_range batch_indices;
+ };
+
++/* Reject overflow before a wrapped size can alias a neighbouring draw.
++ * The product of two uint32_t counts fits in 64 bits, times stride may not. */
++static bool
++kk_draw_size_fits(uint32_t count, uint32_t instances, uint64_t stride,
++                  uint32_t extra)
++{
++   return !stride || (uint64_t)count * instances <= (UINT32_MAX - extra) / stride;
++}
++
+ static uint64_t
+ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
+                         const struct kk_draw_data *data)
+@@ -1220,8 +1236,12 @@
+
+    if (!indirect) {
+       uint32_t verts = data->grid.size.x, instances = data->grid.size.y;
+-      unsigned vb_size =
+-         poly_tcs_in_size(verts * instances, vs->info.vs.outputs_written);
++      const uint32_t stride = poly_tcs_in_size(1, vs->info.vs.outputs_written);
++      if (!kk_draw_size_fits(verts, instances, stride, 0)) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return 0;
++      }
++      const uint32_t vb_size = verts * instances * stride;
+
+       /* Allocate if there are any outputs, or use the null sink to trap
+        * reads if there aren't. Those reads are undefined but should not
+@@ -1230,7 +1250,7 @@
+        *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
+        */
+       if (vb_size)
+-         params.output_buffer = kk_pool_alloc(cmd, vb_size, 4).gpu;
++         params.output_buffer = kk_draw_alloc(cmd, vb_size);
+       else
+          params.output_buffer = 0u;
+    }
+@@ -1245,7 +1265,7 @@
+                       const struct kk_draw_data *draw, uint64_t heap,
+                       uint64_t base)
+ {
+-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   /* A batched draw supplies both the heap and its coordinate base. */
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_shader *tcs = cmd->state.shaders[MESA_SHADER_TESS_CTRL];
+@@ -1281,11 +1301,18 @@
+
+    /* heap is allocated by kk_heap */
+    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
+-   args.patch_coord_buffer =
+-      base ? base : dev->heap->gpu + sizeof(struct poly_heap);
++   if (!args.heap)
++      return;
++   args.patch_coord_buffer = base ? base : args.heap + sizeof(struct poly_heap);
+
+    if (!kk_grid_is_indirect(draw->grid)) {
+       unsigned in_patches = draw->grid.size.x / args.input_patch_size;
++      if (!kk_draw_size_fits(in_patches, draw->grid.size.y,
++                             ((uint64_t)args.tcs_stride_el + 2) * sizeof(uint32_t),
++                             draw_stride_B)) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return;
++      }
+       unsigned unrolled_patches = in_patches * draw->grid.size.y;
+
+       uint32_t alloc = 0;
+@@ -1302,9 +1329,8 @@
+       uint32_t draw_offs = alloc;
+       alloc += draw_stride_B;
+
+-      struct kk_ptr ptr = kk_pool_alloc(cmd, alloc, 4);
+-      gfx->tess.out_draws_addr = ptr.gpu + draw_offs;
+-      uint64_t addr = ptr.gpu;
++      uint64_t addr = kk_draw_alloc(cmd, alloc);
++      gfx->tess.out_draws_addr = addr + draw_offs;
+       args.tcs_buffer = addr + tcs_out_offs;
+       args.patches_per_instance = in_patches;
+       args.coord_allocs = addr + patch_coord_offs;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -244,6 +244,7 @@
+
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+       kk_cmd_pool_release_mtl_objects(pool);
++      kk_draw_cache_trim(kk_cmd_pool_device(pool));
+    }
+
+    /* The command buffers gave their BOs back. Keep as many as were in use at
+@@ -268,6 +269,7 @@
+    VK_FROM_HANDLE(kk_cmd_pool, pool, commandPool);
+
+    vk_command_pool_trim(&pool->vk, flags);
++   kk_draw_cache_trim(kk_cmd_pool_device(pool));
+    kk_cmd_pool_destroy_bos(pool);
+    pool->keep_free_bos = 0;
+    pool->peak_used_bos = pool->num_bos;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -427,6 +427,13 @@
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
+
++   simple_mtx_init(&dev->draw_cache.mutex, mtx_plain);
++   if (debug_get_bool_option("SQUARK_KK_DRAW_CACHE", simulator)) {
++      const uint64_t budget =
++         mtl_device_recommended_max_working_set_size(dev->mtl_handle);
++      dev->draw_cache.limit_B = MIN2(budget / 32, 1024ull << 20);
++   }
++
+    if (pCreateInfo->queueCreateInfoCount > 0) {
+       result =
+          kk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0], 0);
+@@ -497,6 +504,8 @@
+       dev->has_queue = false;
+    }
+ fail_vab_memory:
++   kk_draw_cache_trim(dev);
++   simple_mtx_destroy(&dev->draw_cache.mutex);
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ fail_compiler:
+@@ -550,6 +559,9 @@
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+    }
++
++   kk_draw_cache_trim(dev);
++   simple_mtx_destroy(&dev->draw_cache.mutex);
+
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -29,6 +29,15 @@
+ struct kk_bo;
+ struct kk_physical_device;
+ struct vk_pipeline_cache;
++
++struct kk_draw_cache {
++   simple_mtx_t mutex;
++   struct kk_bo *free;
++   uint64_t free_B;
++   uint64_t limit_B;
++   /* Includes blocks being created outside the lock. */
++   uint32_t active_blocks;
++};
+
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+@@ -141,6 +150,7 @@
+    util_once_flag heap_init_once;
+    bool timing_enabled;
+    uint64_t timing_frequency;
++   struct kk_draw_cache draw_cache;
+    bool batch_tess;
+    bool compact_roots;
+    util_once_flag tess_heap_once;
+@@ -209,6 +219,7 @@
+                                             mtl_texture *texture);
+ void kk_device_remove_texture_from_residency_set(struct kk_device *dev,
+                                                  mtl_texture *texture);
++bool kk_draw_cache_trim(struct kk_device *dev);
+ void kk_device_make_resources_resident(struct kk_device *dev);
+
+ /* The guest application of a device ("gamescope", "steamwebhelper (mesa

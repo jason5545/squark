@@ -42,7 +42,7 @@
 
 ## kk/
 
-套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0026 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
+套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0027 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
 
 | 檔案 | 內容 |
 |---|---|
@@ -68,6 +68,15 @@
 | `0024-…address-root-zero-in-bytes` | 修正 0012 的越界零值位址錯誤：`root_zero_offset` 是位元組位移，卻被當成 `uint64_t contents[]` 的索引，實際指到表外 8 倍的位置。改成加到 `&buf0.contents[0]` 的位址；快取格式升到 4。 |
 | `0025-…vector-uniform-buffer-loads` | 對齊證明的完整四分量 32 位元常數列讀取，改產生一般的向量載入，不再包成 packed 向量；根表配置在開啟時改用 16 byte 對齊。`SQUARK_KK_VECTOR_UBO=1` 開啟，預設值見 0026。 |
 | `0026-…enable-vector-ubo-for-msfs` | vkd3d 回報 `FlightSimulator2024.exe` 時，0025 預設開啟。 |
+| `0027-…recycle-draw-scratch` | 回收直接繪製的頂點和細分控制著色器暫存區，減少命令緩衝區重設時的 Metal heap 釋放。只在 vkd3d 回報 `FlightSimulator2024.exe` 時預設啟用。設 `SQUARK_KK_DRAW_CACHE=0` 關閉，其他程式可設為 `1` 測試。 |
+
+### 0027 的生命週期與驗證
+
+超過 128 KiB、最多 1 MiB 的直接繪製輸出按 256 位元組對齊，依序放進每份命令錄製專用的 2 MiB 區塊。小筆照用原本的上傳區，其他大型配置維持獨立 BO。原始命令與每次重錄各自持有區塊，直到原本允許釋放 BO 的重設或銷毀時點。裝置快取只收閒置區塊，沿用原本的 residency set 項目。取用、歸還、清空清單時持有快取的鎖，釋放或配置 Metal 物件前已解鎖。每次提交和重錄仍先 commit，再要求駐留。
+
+閒置上限取 Metal 建議工作集的 1/32 與 1 GiB 中較小值。使用中的區塊另限三倍預算，超出就改按原大小配置。清理命令池或以 RELEASE_RESOURCES 重設命令池時，清空共用快取的閒置區塊。配置 heap 或 buffer 失敗且能回收閒置區塊時，先清空、commit 再試一次。區塊配置失敗會再試原本的大小。另檢查輸出大小乘法溢位及幾何 heap 配置失敗。
+
+`python3 tools/kk-build/test-draw-cache.py <Mesa build>` 在 CPU 直接編入配置與歸還函式，跑 ASan、UBSan、TSan、八條錄製執行緒與兩條提交執行緒、配置失敗及交錯計時。可加第二個參數指定各命令的大小序列。加 `--metal` 會呼叫實際的 Metal heap 與 residency set API，無 GPU 命令。此時可用 `--sequence <檔案>` 重現跨幀交錯，每行為命令編號和位元組數，大小 0 代表整份歸還。主機端計時只涵蓋暫存配置、歸還和集合提交，無法推算模擬器 FPS。
 
 ### 0019 的適用範圍與驗證
 
