@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x=32) in;
+#ifdef FLOAT
+#define V vec4
+#define T float
+#else
+#define V uvec4
+#define T uint
+#endif
+layout(std140, set=0, binding=0) uniform Constants { V params[64]; };
+layout(std430, set=0, binding=1) buffer Result { T data[]; };
+T read_row(uint i) {
+    V v = params[i & 63u];
+#ifdef PARTIAL
+    return v.x + T(3)*v.y;
+#else
+    return v.x + T(3)*v.y + T(5)*v.z + T(7)*v.w;
+#endif
+}
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    data[x] = read_row(x)+read_row(x+3)+read_row(x+7)+read_row(x+9)
+             +read_row(x+17)+read_row(x+19)+read_row(x+37)+read_row(x+41);
+}

@@ -1,5 +1,6 @@
 /* CPU-only. Compile the driver's uploader directly. Replace Metal memory,
  * the BO free list and the argument table with ordinary host storage. */
+#include "kk_physical_device.h"
 #include "kk_cmd_buffer.c"
 #include <time.h>
 
@@ -8,6 +9,7 @@ enum { BO_COUNT = 256, DRAWS = 10087 };
 typedef struct kk_root_descriptor_table Root;
 static struct kk_cmd_buffer cmd;
 static struct kk_device dev;
+static struct kk_physical_device pdev;
 static struct kk_cmd_bo blocks[BO_COUNT];
 static struct kk_bo buffers[BO_COUNT];
 static unsigned used, limit, binds;
@@ -38,6 +40,7 @@ static void begin(bool enabled) {
     memset(&cmd.uploader, 0, sizeof(cmd.uploader));
     list_inithead(&cmd.uploader.bos);
     cmd.vk.base.device = &dev.vk;
+    dev.vk.physical = &pdev.vk;
     cmd.vk.record_result = VK_SUCCESS;
     dev.compact_roots = enabled;
     used = binds = bound = 0;
@@ -87,6 +90,9 @@ static void verify(void) {
         bool dynamic[2] = {false, false};
         seed = 73 + round;
         begin(on);
+#ifdef TEST_VECTOR_UBO
+        pdev.settings.vector_ubo = round & 1;
+#endif
         for (unsigned i = 0; i < COUNT; ++i) {
             bool compute = (random_word() % 6) == 0;
             VkPipelineBindPoint point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -105,6 +111,9 @@ static void verify(void) {
             desc->root_dirty = true;
             uint64_t addr = kk_upload_descriptor_root(&cmd, point);
             CHECK(addr && addr == desc->root.addr && !desc->root_dirty);
+#ifdef TEST_VECTOR_UBO
+            if (pdev.settings.vector_ubo) CHECK(!(addr % 16));
+#endif
             kk_cmd_bind_root_to_argument_table(&cmd, addr);
             kk_cmd_bind_root_to_argument_table(&cmd, addr);
             CHECK(bound == addr && cmd.state.root_addr == addr);

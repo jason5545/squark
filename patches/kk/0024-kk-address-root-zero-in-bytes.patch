@@ -1,0 +1,37 @@
+kk: address the root zero range in bytes, not 64-bit array indices
+
+Buffer::contents is a uint64_t array, so &contents[root_zero_offset] pointed
+root_zero_offset * 8 bytes past the root table. Out-of-bounds UBO loads read
+unrelated bytes instead of zero. Add the byte offset to the base address and
+bump the shader cache format version to 4.
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1725,7 +1725,10 @@
+          src_to_msl(ctx, &instr->src[0]);
+          P(ctx, " + ");
+          src_to_msl(ctx, &instr->src[1]);
+-         P(ctx, ") : (ulong)&buf0.contents[%u])", ctx->root_zero_offset);
++         /* root_zero_offset is in bytes. Buffer::contents has 64-bit
++          * elements. Add to the address, not to the array index. */
++         P(ctx, ") : ((ulong)&buf0.contents[0] + %uul))",
++           ctx->root_zero_offset);
+          if (instr->def.num_components != 1) {
+             P(ctx, ")");
+          }
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1052,9 +1052,8 @@
+ 
+    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                        sizeof(instance->driver_build_sha));
+-   /* Root zero range now precedes the dynamic buffers. Cached MSL embeds
+-    * these offsets, including for devices using full-sized uploads. */
+-   const uint32_t cache_format_version = 3;
++   /* Cached bounded loads must use byte addressing for root.zero. */
++   const uint32_t cache_format_version = 4;
+    _mesa_blake3_update(&blake3_ctx, &cache_format_version,
+                        sizeof(cache_format_version));
+ 

@@ -1,0 +1,136 @@
+kk: keep aligned robust UBO row loads as vector loads
+
+The bounded uniform-buffer load path emits packed vector loads so the
+fallback and offset arithmetic have scalar alignment. When the load is a
+complete four-component 32-bit row at proven 16-byte alignment, emit an
+ordinary vector load instead, preserving the unconditional address select.
+The root table is allocated at 16-byte alignment while this is enabled.
+SQUARK_KK_VECTOR_UBO=1 enables it.
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -26,6 +26,8 @@
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
+    uint32_t root_zero_offset;
++   /* Host guarantees 16-byte alignment of the root binding. */
++   bool vector_ubo;
+    bool uses_per_draw_data;
+    /* Fragment shader interlock (D3D12 ROVs) through Metal raster order groups:
+     * storage texture handles and device memory are reached from parameters
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1713,7 +1713,14 @@
+       if (ctx->root_zero_offset != 0u) {
+          /* Out of bounds, load the root table's zero bytes instead: the load
+           * itself is unconditional. */
+-         if (instr->def.num_components == 1) {
++         /* A packed vector only promises scalar alignment. Keep the same
++          * address selection and width, but preserve NIR's alignment for
++          * complete 16-byte rows, including the fallback address. */
++         const bool vector = ctx->vector_ubo && !(ctx->root_zero_offset % 16) &&
++                             instr->def.num_components == 4 && instr->def.bit_size == 32 &&
++                             nir_intrinsic_access(instr) == 0 && nir_intrinsic_align(instr) >= 16 &&
++                             nir_def_components_read(&instr->def) == 0xf;
++         if (instr->def.num_components == 1 || vector) {
+             P(ctx, "*(constant %s*)(", type);
+          } else {
+             P(ctx, "%s(*(constant packed_%s*)(", type, type);
+@@ -1729,7 +1736,7 @@
+           * elements. Add to the address, not to the array index. */
+          P(ctx, ") : ((ulong)&buf0.contents[0] + %uul))",
+            ctx->root_zero_offset);
+-         if (instr->def.num_components != 1) {
++         if (instr->def.num_components != 1 && !vector) {
+             P(ctx, ")");
+          }
+          P(ctx, ";\n");
+@@ -3443,6 +3450,7 @@
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
+       .root_zero_offset = options->root_zero_offset,
++      .vector_ubo = options->vector_ubo,
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -51,6 +51,8 @@
+     * an unconditional load the compiler can schedule freely, instead of a
+     * load under a condition. 0: no such bytes, the load stays conditional. */
+    uint32_t root_zero_offset;
++   /* Host guarantees 16-byte alignment of the root binding. */
++   bool vector_ubo;
+ };
+ 
+ /* Assumes nir_shader_gather_info has been called beforehand. */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -14,6 +14,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
+ #include "kk_image_view.h"
++#include "kk_physical_device.h"
+ #include "kk_query_pool.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -1199,7 +1200,11 @@
+    const bool compact =
+       kk_cmd_buffer_device(cmd)->compact_roots && !desc->has_dynamic_buffers;
+    const uint32_t size = compact ? KK_STATIC_ROOT_SIZE : sizeof(*root);
+-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, size, 8u);
++   /* Out-of-range vector reads use the root's zero bytes. */
++   static_assert(offsetof(struct kk_root_descriptor_table, zero) % 16 == 0,
++                 "Root zero range must be vector aligned");
++   const bool vector_ubo = kk_device_physical(kk_cmd_buffer_device(cmd))->settings.vector_ubo;
++   struct kk_ptr root_ptr = kk_pool_alloc(cmd, size, vector_ubo ? 16u : 8u);
+    if (unlikely(!root_ptr.gpu))
+       return 0u;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1268,6 +1268,7 @@
+       .mem_ctx = NULL,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
+       .root_zero_offset = offsetof(struct kk_root_descriptor_table, zero),
++      .vector_ubo = pdev->settings.vector_ubo,
+    };
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1066,6 +1066,9 @@
+                        sizeof(pdev->settings.disabled_workarounds));
+    /* The other debug flags only affect logging or advertised capabilities.
+     * force_robustness changes both SPIR-V translation and NIR lowering. */
++   /* The vector and packed versions generate different MSL. */
++   if (pdev->settings.vector_ubo)
++      _mesa_blake3_update(&blake3_ctx, "vector-ubo-v1", sizeof("vector-ubo-v1"));
+    const bool force_robustness = KK_DEBUG(FORCE_ROBUSTNESS);
+    _mesa_blake3_update(&blake3_ctx, &force_robustness,
+                        sizeof(force_robustness));
+@@ -1199,6 +1202,7 @@
+ {
+    struct kk_env_settings *settings = &pdev->settings;
+ 
++   settings->vector_ubo = debug_get_bool_option("SQUARK_KK_VECTOR_UBO", false);
+    settings->gpu_capture_enabled =
+       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -53,6 +53,7 @@
+ struct kk_env_settings {
+    bool experimental_enabled;
+    bool gpu_capture_enabled;
++   bool vector_ubo;
+    const char *gpu_capture_dir;
+    uint64_t disabled_workarounds;
+ };

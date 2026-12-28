@@ -1,0 +1,38 @@
+kk: enable vector UBO loads by default for MSFS
+
+Read the application name after physical-device init and default the
+vector load path on for FlightSimulator2024.exe with vkd3d. The
+SQUARK_KK_VECTOR_UBO environment variable still overrides it.
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1202,7 +1202,11 @@
+ {
+    struct kk_env_settings *settings = &pdev->settings;
+ 
+-   settings->vector_ubo = debug_get_bool_option("SQUARK_KK_VECTOR_UBO", false);
++   const struct vk_app_info *app = &kk_physical_device_instance(pdev)->vk.app_info;
++   const bool simulator = app->app_name && app->engine_name &&
++                          !strcasecmp(app->app_name, "FlightSimulator2024.exe") &&
++                          !strcmp(app->engine_name, "vkd3d");
++   settings->vector_ubo = debug_get_bool_option("SQUARK_KK_VECTOR_UBO", simulator);
+    settings->gpu_capture_enabled =
+       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
+ 
+@@ -1262,7 +1266,6 @@
+       goto fail_alloc;
+    }
+    get_metal_limits(pdev);
+-   kk_parse_environment_options(pdev);
+ 
+    struct vk_physical_device_dispatch_table dispatch_table;
+    vk_physical_device_dispatch_table_from_entrypoints(
+@@ -1287,6 +1290,7 @@
+    if (result != VK_SUCCESS)
+       goto fail_mtl_dev;
+ 
++   kk_parse_environment_options(pdev);
+    kk_physical_device_init_pipeline_cache(pdev);
+ 
+    uint64_t sysmem_size_B = kk_get_sysmem_heap_size(pdev);

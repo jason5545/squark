@@ -17,6 +17,9 @@ def main():
     row = next(r for r in db if r["file"].endswith("/kk_cmd_buffer.c"))
     command = row.get("arguments") or shlex.split(row["command"])
     flags = [x for x in command if x.startswith(("-I", "-D"))]
+    header = (Path(row["directory"]) / row["file"]).with_name("kk_physical_device.h")
+    if "bool vector_ubo;" in header.read_text():
+        flags.append("-DTEST_VECTOR_UBO")
     source = Path(__file__).resolve().with_suffix(".c")
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "test"

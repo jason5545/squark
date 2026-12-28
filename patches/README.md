@@ -28,7 +28,7 @@
 
 ## kk/
 
-套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0020 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
+套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0026 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
 
 | 檔案 | 內容 |
 |---|---|
@@ -51,6 +51,9 @@
 | `0021-…descriptor-host-mapping` | 搭配 vkd3d-proton 0006，讓 CPU 直接存取可逐位元組複製的描述元。預設值見 0023。 |
 | `0022-…compact-root-uploads` | `SQUARK_KK_COMPACT_ROOT=1` 開啟較短的根描述表上傳，並省去重複綁定相同位址。預設值見 0023。 |
 | `0023-…enable-host-copy-and-compact-roots-for-msfs` | vkd3d 回報 `FlightSimulator2024.exe` 時，0021、0022 預設開啟。 |
+| `0024-…address-root-zero-in-bytes` | 修正 0012 的越界零值位址錯誤：`root_zero_offset` 是位元組位移，卻被當成 `uint64_t contents[]` 的索引，實際指到表外 8 倍的位置。改成加到 `&buf0.contents[0]` 的位址；快取格式升到 4。 |
+| `0025-…vector-uniform-buffer-loads` | 對齊證明的完整四分量 32 位元常數列讀取，改產生一般的向量載入，不再包成 packed 向量；根表配置在開啟時改用 16 byte 對齊。`SQUARK_KK_VECTOR_UBO=1` 開啟，預設值見 0026。 |
+| `0026-…enable-vector-ubo-for-msfs` | vkd3d 回報 `FlightSimulator2024.exe` 時，0025 預設開啟。 |
 
 ### 0019 的適用範圍與驗證
 
@@ -95,6 +98,12 @@ Metal 只對「透過帶 `raster_order_group` 屬性的參數」做的存取保�
 - `SQUARK_KK_COMPACT_ROOT` 控制根描述表上傳長度和重複綁定。關閉時仍要使用配合新版配置的著色器。
 
 [CPU 測試](../tools/vk-push-draw/)會模擬 Vulkan 驅動，測量 Wine 邊界及 vkd3d 選路，不能用來推算整幀或實飛 FPS。
+
+### 0024–0026 的越界修正與向量常數讀取
+
+- 0012 讓越界 UBO 讀取改讀根描述表的零值區（`kk_root_descriptor_table::zero`），但 MSL 產生器把位元組位移寫成 `&buf0.contents[1184]`。`Buffer::contents` 是 `uint64_t` 陣列，Apple 離線編譯後實際指到 9,472 位元組處，超出 2,272 位元組的根表。`0` 改由 `&buf0.contents[0] + 1184ul` 取得。0024 同時把 shader cache 格式版本升到 4，避免載入舊的錯讀 MSL。CPU 測試在表外放測試資料時，舊版越界讀回 50，修正後為 0。
+- 0025 只在同時滿足以下條件時把 bounded UBO 讀取寫成 `*(constant T4*)`：四分量、32 位元、`nir_intrinsic_access == 0`、`nir_intrinsic_align >= 16`、四個分量都被讀取、`root_zero_offset` 不為 0 且是 16 的倍數。其他情況維持原本的 `packed` 載入，包含只讀部分分量、未對齊證明、空描述元與 `TEST_WEAK_ALIGN`。開啟時根描述表的 `kk_pool_alloc` 對齊改為 16，並以 `static_assert` 檢查零值區位移；shader cache 的鍵加入 `vector-ubo-v1`。0026 把 `kk_parse_environment_options` 移到 `vk_physical_device_init` 之後，才能讀取程式名稱，僅在 `FlightSimulator2024.exe` ＋ `vkd3d` 時預設開啟；`SQUARK_KK_VECTOR_UBO=0` 可關閉，其他程式預設關閉。
+- `python3 tools/kk-build/ubo/run.py <已建置 Mesa build>` 在 CPU 上把自寫 GLSL 經 KK 原始碼產生 MSL，再交給 `xcrun metal` 離線編譯成 ARM64 中間碼執行，逐筆比對 16,640 個輸出。整數與浮點各讀八列常數時，const 位址空間載入由 34 筆降到 10 筆、16-byte 對齊的向量載入由 0 筆變 8 筆（原本 32 筆純量載入）；部分讀取、弱對齊與關閉時 MSL 相同。這項檢查只看離線編譯的 IR 與輸出，不是 GPU 執行時間；實飛效果與逐像素正確性仍待 GPU 空閒時驗證。`tools/kk-build/test-compact-root.py` 另加入開關交替與 16-byte 對齊斷言。
 
 ## sdl/
 
