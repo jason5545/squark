@@ -1,0 +1,436 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -394,6 +394,9 @@
+    cmd->one_time_submit =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    cmd->replay = false;
++   cmd->tess_batch.count = 0;
++   cmd->tess_batch.used_B = 0;
++   cmd->tess_batch.after_barrier = false;
+    memset(&cmd->record, 0, sizeof(cmd->record));
+
+    /* vk_command_buffer_begin will reset the command buffer meaning the
+@@ -771,6 +774,9 @@
+
+    /* Render first as it may open a compute encoder for post render writes. */
+    if (cmd->metal.render) {
++      if (cmd->tess_batch.count)
++         kk_flush_tess_batch(cmd);
++      cmd->tess_batch.after_barrier = false;
+       end_encoder(cmd, cmd->metal.render);
+       cmd->metal.render = NULL;
+       end_pre_gfx(cmd);
+@@ -870,6 +876,7 @@
+     * barrier. To take advantage of this we need to remove the chaining of
+     * encoders. */
+    if (cmd->metal.render) {
++      cmd->tess_batch.after_barrier = true;
+       /* Multisample attachments require render pass split always. Then based on
+        * the barrier and if we are using depth/stencil or not, we may have to
+        * break the render pass. See comment in kk_barrier_requires_encoder_split
+@@ -1208,14 +1215,25 @@
+                     bool pre_gfx, enum libkk_program idx, void *data,
+                     size_t data_size)
+ {
+-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
+-   cmd->record.precomp |= BITFIELD_BIT(idx);
+-
+    mtl_compute_encoder *encoder =
+       pre_gfx ? cs_get_pre_gfx(cmd) : cs_get_compute(cmd);
+    mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH);
++   kk_dispatch_precomp_unbarriered(cmd, encoder, grid, idx, data, data_size);
++   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
++                                    MTL_STAGE_DISPATCH);
++   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
++}
++
++void
++kk_dispatch_precomp_unbarriered(struct kk_cmd_buffer *cmd,
++                                mtl_compute_encoder *encoder,
++                                struct kk_grid grid, enum libkk_program idx,
++                                const void *data, size_t data_size)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_precompiled_shader *prog = &dev->precompiled_cache.shaders[idx];
++   cmd->record.precomp |= BITFIELD_BIT(idx);
+
+    struct kk_ptr data_gpu = kk_pool_upload(cmd, data, data_size, 8u);
+    if (unlikely(!data_gpu.gpu))
+@@ -1235,11 +1253,6 @@
+    else
+       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, grid.addr,
+                                                      local_size);
+-   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+-                                    MTL_STAGE_DISPATCH);
+-
+-   /* Rebind the existing root. */
+-   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+ }
+
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -272,6 +272,19 @@
+    mtl_counter_heap *heap;
+    enum mtl_render_stages stage;
+    uint32_t index;
++};
++
++struct kk_tess_job {
++   mtl_compute_pipeline_state *vs, *tcs;
++   uint64_t root, per_draw, params;
++   uint32_t vertices, instances, patches, tcs_width;
++};
++
++struct kk_tess_batch {
++   struct kk_tess_job jobs[16];
++   unsigned count;
++   uint32_t used_B;
++   bool after_barrier;
+ };
+
+ struct kk_cmd_buffer {
+@@ -336,6 +349,7 @@
+       /* Address of the binding 0 for when compute dispatches modify it.
+        * We are trying to be nice to ourselves. */
+       uint64_t root_addr;
++      uint64_t per_draw_addr;
+       /* Only tracks graphics shaders since compute is always bound for now. */
+       uint32_t dirty_shaders;
+    } state;
+@@ -348,6 +362,7 @@
+    /* The geometry heap was reset for the open or next render encoder: its
+     * allocations stay until that render encoder ends (cs_end). */
+    bool uses_heap;
++   struct kk_tess_batch tess_batch;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+     * enqueueing in the trampolines since they can never be replayed. */
+    bool one_time_submit;
+@@ -403,6 +418,7 @@
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_pre_gfx(struct kk_cmd_buffer *cmd);
+ void kk_cmd_count_ts_writes(struct kk_cmd_buffer *cmd, uint32_t writes);
++void kk_flush_tess_batch(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ bool kk_cmd_land_ts_resolves(struct kk_cmd_buffer *cmd);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+@@ -519,6 +535,11 @@
+                          bool pre_gfx, enum libkk_program idx, void *data,
+                          size_t data_size);
+
++void kk_dispatch_precomp_unbarriered(struct kk_cmd_buffer *cmd,
++                                      mtl_compute_encoder *encoder,
++                                      struct kk_grid grid, enum libkk_program idx,
++                                      const void *data, size_t data_size);
++
+ #define MESA_DISPATCH_PRECOMP kk_dispatch_precomp
+
+ void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1188,6 +1188,8 @@
+    } index;
+    uint32_t vertex_offset;
+    enum mtl_primitive_type primitive_type;
++   uint64_t batch_heap;
++   struct kk_addr_range batch_indices;
+ };
+
+ static uint64_t
+@@ -1240,7 +1242,8 @@
+
+ static void
+ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+-                      const struct kk_draw_data *draw)
++                      const struct kk_draw_data *draw, uint64_t heap,
++                      uint64_t base)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+@@ -1255,7 +1258,7 @@
+          : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+
+    struct poly_tess_params args = {
+-      .heap = kk_heap(cmd, false),
++      .heap = heap ? heap : kk_heap(cmd, false),
+       .tcs_stride_el = tcs->info.tess.tcs_output_stride / 4,
+       .statistic = 0u,
+       .input_patch_size = dyn->ts.patch_control_points,
+@@ -1278,7 +1281,8 @@
+
+    /* heap is allocated by kk_heap */
+    /* TODO_KOSMICKRISP Self-contained until we have rodata at the device. */
+-   args.patch_coord_buffer = dev->heap->gpu + sizeof(struct poly_heap);
++   args.patch_coord_buffer =
++      base ? base : dev->heap->gpu + sizeof(struct poly_heap);
+
+    if (!kk_grid_is_indirect(draw->grid)) {
+       unsigned in_patches = draw->grid.size.x / args.input_patch_size;
+@@ -2299,7 +2303,8 @@
+          kk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
+       gfx->per_draw_data.tess_params = tess_args.gpu;
+       if (tess_args.gpu) {
+-         kk_upload_tess_params(cmd, tess_args.cpu, draw);
++         kk_upload_tess_params(cmd, tess_args.cpu, draw, draw->batch_heap,
++                               draw->batch_indices.addr);
+       }
+    }
+
+@@ -2319,6 +2324,7 @@
+    if (unlikely(!shader_data_gpu.gpu))
+       return;
+
++   cmd->state.per_draw_addr = shader_data_gpu.gpu;
+    mtl_set_address(cmd->argument_table, shader_data_gpu.gpu, 2u);
+ }
+
+@@ -2334,6 +2340,160 @@
+       mtl_dispatch_threadgroups_with_indirect_buffer(enc, grid.addr,
+                                                      local_size);
+ }
++
++#define KK_TESS_BATCH_BYTES (2048u * 1024u * 1024u)
++#define KK_TESS_PATCH_BYTES (100u * 1024u)
++
++static void
++kk_init_tess_heap(const void *data)
++{
++   struct kk_device *dev = (struct kk_device *)data;
++   uint64_t budget = mtl_device_recommended_max_working_set_size(dev->mtl_handle);
++   uint64_t size = MIN2(budget / 32, KK_TESS_BATCH_BYTES);
++   if (size < 512u * 1024u * 1024u ||
++       kk_alloc_bo(dev, &dev->vk.base, size, 0, &dev->tess_heap) != VK_SUCCESS)
++      dev->tess_heap = NULL;
++}
++
++static bool
++kk_prepare_tess_batch(struct kk_cmd_buffer *cmd, struct kk_draw_data *draw)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_tess_batch *batch = &cmd->tess_batch;
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   struct kk_shader *tcs = cmd->state.shaders[MESA_SHADER_TESS_CTRL];
++   if (kk_grid_is_indirect(draw->grid) || !tcs ||
++       vs->info.writes_memory || tcs->info.writes_memory ||
++       gfx->tess.info.mode != TESS_PRIMITIVE_TRIANGLES || gfx->tess.info.points ||
++       cmd->vk.dynamic_graphics_state.ts.patch_control_points != 3 ||
++       draw->grid.size.x % 3 || !cmd->metal.render)
++      return true;
++
++   uint64_t patches = (uint64_t)(draw->grid.size.x / 3) * draw->grid.size.y;
++   if (!patches || patches > KK_TESS_BATCH_BYTES / KK_TESS_PATCH_BYTES)
++      return true;
++
++   util_call_once_data(&dev->tess_heap_once, kk_init_tess_heap, dev);
++   if (!dev->tess_heap || patches * KK_TESS_PATCH_BYTES > dev->tess_heap->size_B)
++      return true;
++
++   uint32_t size_B = patches * KK_TESS_PATCH_BYTES;
++   gfx->render.pre_gfx = true;
++   if (!cmd->metal.render_first || batch->after_barrier ||
++       batch->count == ARRAY_SIZE(batch->jobs) ||
++       size_B > dev->tess_heap->size_B - batch->used_B) {
++      kk_apply_attachment_store_ops(cmd, true);
++      cs_end(cmd);
++      kk_cmd_buffer_dirty_all_gfx(cmd);
++      gfx->need_to_start_render_pass = true;
++      if (!kk_flush_gfx_state(cmd))
++         return false;
++   }
++
++   cs_get_pre_gfx(cmd);
++   if (!cmd->metal.pre_gfx.compute)
++      return true;
++
++   struct poly_heap slice = {
++      .base = dev->tess_heap->gpu + batch->used_B,
++      .size = size_B,
++   };
++   struct kk_ptr heap = kk_pool_upload(cmd, &slice, sizeof(slice), 16);
++   if (!heap.gpu)
++      return false;
++
++   draw->batch_heap = heap.gpu;
++   draw->batch_indices = (struct kk_addr_range){.addr = slice.base, .range = size_B};
++   batch->used_B += size_B;
++   return true;
++}
++
++static struct kk_draw_data
++kk_enqueue_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
++{
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   struct kk_tess_batch *batch = &cmd->tess_batch;
++   struct kk_tess_job *job = &batch->jobs[batch->count++];
++   job->vs = gfx->pipe->gfx.pre_render[0];
++   job->tcs = gfx->pipe->gfx.pre_render[1];
++   job->root = cmd->state.root_addr;
++   job->per_draw = cmd->state.per_draw_addr;
++   job->params = gfx->per_draw_data.tess_params;
++   job->vertices = draw.grid.size.x;
++   job->instances = draw.grid.size.y;
++   job->patches = job->vertices / 3 * job->instances;
++   job->tcs_width =
++      cmd->state.shaders[MESA_SHADER_TESS_CTRL]->info.tess.tcs_output_patch_size;
++   kk_cb_record_op(&cmd->record, KK_CB_OP_GS_TESS);
++
++   draw.grid = kk_grid_indirect(gfx->tess.out_draws_addr);
++   draw.index.gpu = draw.batch_indices;
++   draw.index.el_size_B = 4u;
++   draw.primitive_type = mesa_prim_to_mtl_primitive_type(gfx->tess.prim);
++   return draw;
++}
++
++static void
++kk_tess_barrier(mtl_compute_encoder *enc)
++{
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
++                                    MTL_STAGE_DISPATCH);
++}
++
++static void
++kk_tess_tri_stage(struct kk_cmd_buffer *cmd, mtl_compute_encoder *enc,
++                  enum poly_tess_mode mode)
++{
++   const struct kk_tess_batch *batch = &cmd->tess_batch;
++   kk_tess_barrier(enc);
++   for (unsigned i = 0; i < batch->count; ++i) {
++      const struct kk_tess_job *job = &batch->jobs[i];
++      struct libkk_tess_tri_args args = {.p = job->params, .tess_mode = mode};
++      kk_dispatch_precomp_unbarriered(cmd, enc, kk_grid_1d(job->patches),
++                                      LIBKK_TESS_TRI, &args, sizeof(args));
++   }
++}
++
++void
++kk_flush_tess_batch(struct kk_cmd_buffer *cmd)
++{
++   struct kk_tess_batch *batch = &cmd->tess_batch;
++   mtl_compute_encoder *enc = cmd->metal.pre_gfx.compute;
++   assert(enc && cmd->metal.render);
++
++   for (unsigned stage = 0; stage < 2; ++stage) {
++      const bool vs = stage == 0;
++      kk_tess_barrier(enc);
++      for (unsigned i = 0; i < batch->count; ++i) {
++         const struct kk_tess_job *job = &batch->jobs[i];
++         struct mtl_size grid = {
++            vs ? job->vertices : job->vertices / 3 * job->tcs_width,
++            job->instances, 1,
++         };
++         struct mtl_size local = {vs ? KK_POLY_WG_SIZE : job->tcs_width, 1, 1};
++         mtl_set_address(cmd->argument_table, job->root, 0u);
++         mtl_set_address(cmd->argument_table, job->per_draw, 2u);
++         mtl_compute_set_pipeline_state(enc, vs ? job->vs : job->tcs);
++         mtl_dispatch_threads(enc, grid, local);
++      }
++   }
++
++   kk_tess_tri_stage(cmd, enc, POLY_TESS_MODE_COUNT);
++   kk_tess_barrier(enc);
++   for (unsigned i = 0; i < batch->count; ++i) {
++      struct libkk_prefix_sum_tess_args args = {.p = batch->jobs[i].params};
++      kk_dispatch_precomp_unbarriered(cmd, enc, kk_grid_1d(1024u),
++                                      LIBKK_PREFIX_SUM_TESS, &args, sizeof(args));
++   }
++   kk_tess_tri_stage(cmd, enc, POLY_TESS_MODE_WITH_COUNTS);
++
++   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
++   mtl_set_address(cmd->argument_table, cmd->state.per_draw_addr, 2u);
++   batch->count = 0;
++   batch->used_B = 0;
++}
++
+
+ static struct kk_draw_data
+ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+@@ -2677,12 +2837,22 @@
+    for (uint32_t i = 0; i < data->draw_count; i++) {
+       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
+
++      if (tess && !geom && data->draw_count == 1 &&
++          kk_cmd_buffer_device(cmd)->batch_tess &&
++          !kk_prepare_tess_batch(cmd, &draw_data))
++         return;
++
+       if (data->upload_mask)
+          kk_upload_per_draw_data(cmd, data->upload_mask, i, &draw_data,
+                                  gs_restart);
+
+-      if (tess)
++      if (draw_data.batch_heap) {
++         if (vk_command_buffer_has_error(&cmd->vk))
++            return;
++         draw_data = kk_enqueue_tess(cmd, draw_data);
++      } else if (tess) {
+          draw_data = kk_launch_tess(cmd, draw_data);
++      }
+       if (geom)
+          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -386,6 +386,12 @@
+    if (result != VK_SUCCESS)
+       goto fail_alloc;
+
++   const struct vk_app_info *app = &pdev->vk.instance->app_info;
++   bool simulator = app->app_name && app->engine_name &&
++                    !strcasecmp(app->app_name, "FlightSimulator2024.exe") &&
++                    !strcmp(app->engine_name, "vkd3d");
++   dev->batch_tess = debug_get_bool_option("SQUARK_KK_TESS_BATCH", simulator);
++
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;
+    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
+@@ -530,6 +536,8 @@
+    /* Geometry heap */
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
++   if (dev->tess_heap)
++      kk_destroy_bo(dev, dev->tess_heap);
+
+    if (dev->has_queue) {
+       kk_queue_finish(dev, &dev->queue);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -139,6 +139,9 @@
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
++   bool batch_tess;
++   util_once_flag tess_heap_once;
++   struct kk_bo *tess_heap;
+
+    /* Sampler min/max reduction emulation before Apple10 (kk_shader.c): a
+     * descriptor set got a reduction sampler, so pipelines read from a
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1173,6 +1173,7 @@
+                    const struct vk_graphics_pipeline_state *state)
+ {
+    shader->info.stage = nir->info.stage;
++   shader->info.writes_memory = nir->info.writes_memory;
+    shader->info.uses_per_draw_data = msl_gather_uses_per_draw_data(nir);
+    shader->info.num_cull_distances = nir->info.cull_distance_array_size;
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -55,6 +55,7 @@
+
+    /* Required for fragment shader cull distance discards. */
+    uint8_t num_cull_distances;
++   bool writes_memory;
+
+    /* VS or CS with a minmax program: descriptor sets whose reduction samplers
+     * need it (kk_compile_programs) */

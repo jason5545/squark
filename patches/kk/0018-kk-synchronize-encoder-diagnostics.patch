@@ -1,0 +1,72 @@
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.m b/src/kosmickrisp/bridge/mtl_command_buffer.m
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.m
+@@ -25,6 +25,16 @@
+    log_every_resolve = every_call;
+ }
+
++static pthread_once_t diagnostics_once = PTHREAD_ONCE_INIT;
++static bool diagnostics_requested;
++
++static void
++read_diagnostics_option(void)
++{
++   const char *env = getenv("MESA_KK_ENCODER_LOG");
++   diagnostics_requested = env && env[0] && strcmp(env, "0") != 0;
++}
++
+ /* The sample of the first 64 resolves of each thread is off unless asked for
+  * with MESA_KK_ENCODER_LOG=1, like the encoder shape log (mtl_encoder.m): a
+  * game that records on many threads would write it once per thread. Invalid
+@@ -32,12 +42,8 @@
+ static bool
+ resolve_sample_requested(void)
+ {
+-   static int requested = -1;
+-   if (requested < 0) {
+-      const char *env = getenv("MESA_KK_ENCODER_LOG");
+-      requested = env && env[0] && strcmp(env, "0") != 0;
+-   }
+-   return requested;
++   pthread_once(&diagnostics_once, read_diagnostics_option);
++   return diagnostics_requested;
+ }
+
+ void
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -42,6 +42,16 @@
+    encoder_log_shapes_any_gpu = new_shapes_any_gpu;
+ }
+
++static pthread_once_t diagnostics_once = PTHREAD_ONCE_INIT;
++static bool diagnostics_requested;
++
++static void
++read_diagnostics_option(void)
++{
++   const char *env = getenv("MESA_KK_ENCODER_LOG");
++   diagnostics_requested = env && env[0] && strcmp(env, "0") != 0;
++}
++
+ /* Off unless asked for: on an Apple9 GPU this wrote ~500 lines a second into
+  * the Wine log of MSFS 2024 (94% of it). MESA_KK_ENCODER_LOG=1 turns the
+  * shape log back on for Apple9 and newer GPUs; MESA_KK_DEBUG=cbs logs every
+@@ -52,14 +62,10 @@
+ {
+    static _Thread_local id<MTLDevice> last_device;
+    static _Thread_local bool enabled;
+-   static int requested = -1;
+    if (encoder_log_all || encoder_log_shapes_any_gpu)
+       return true;
+-   if (requested < 0) {
+-      const char *env = getenv("MESA_KK_ENCODER_LOG");
+-      requested = env && env[0] && strcmp(env, "0") != 0;
+-   }
+-   if (!requested)
++   pthread_once(&diagnostics_once, read_diagnostics_option);
++   if (!diagnostics_requested)
+       return false;
+    if (device != last_device) {
+       last_device = device;
