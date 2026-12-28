@@ -1,0 +1,140 @@
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index 5577227..76e519a 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -21,6 +21,33 @@
+ #include "util/half_float.h"
+ #include "util/u_atomic.h"
+
++/* Private VK_VALVE_descriptor_set_host_mapping contract with Squark.
++ * Zero stride and a null mapping both mean use vkUpdateDescriptorSets. */
++VKAPI_ATTR void VKAPI_CALL
++kk_GetDescriptorSetLayoutHostMappingInfoVALVE(
++   VkDevice device, const VkDescriptorSetBindingReferenceVALVE *ref,
++   VkDescriptorSetLayoutHostMappingInfoVALVE *info)
++{
++   VK_FROM_HANDLE(kk_descriptor_set_layout, layout, ref->descriptorSetLayout);
++   info->descriptorOffset = 0;
++   info->descriptorSize = 0;
++   if (!layout->host_copyable || ref->binding >= layout->binding_count)
++      return;
++
++   const struct kk_descriptor_set_binding_layout *binding =
++      &layout->binding[ref->binding];
++   info->descriptorOffset = binding->offset;
++   info->descriptorSize = binding->stride;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetDescriptorSetHostMappingVALVE(VkDevice device, VkDescriptorSet descriptorSet,
++                                    void **ppData)
++{
++   VK_FROM_HANDLE(kk_descriptor_set, set, descriptorSet);
++   *ppData = set->layout->host_copyable ? set->mapped_ptr : NULL;
++}
++
+ static inline uint32_t
+ align_u32(uint32_t v, uint32_t a)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+index 32cffdb..bbd58da 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -105,6 +105,40 @@ kk_descriptor_get_type_list(VkDescriptorType type,
+    return type_list;
+ }
+
++/* Match the byte-only cases in kk_UpdateDescriptorSets. In particular, a
++ * sampler may change reduction_samplers, and dynamic buffers have side data. */
++static bool
++kk_host_copy_type(VkDescriptorType type)
++{
++   switch (type) {
++   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++kk_host_copy_binding(VkDescriptorType type,
++                     const VkMutableDescriptorTypeListEXT *list)
++{
++   if (type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
++      return kk_host_copy_type(type);
++
++   if (!list || !list->descriptorTypeCount)
++      return false;
++   for (uint32_t i = 0; i < list->descriptorTypeCount; i++) {
++      if (!kk_host_copy_type(list->pDescriptorTypes[i]))
++         return false;
++   }
++   return true;
++}
++
+ static void
+ kk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
+                                  struct vk_descriptor_set_layout *vk_layout)
+@@ -158,6 +192,7 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+    layout->vk.destroy = kk_descriptor_set_layout_destroy;
+    layout->flags = pCreateInfo->flags;
+    layout->binding_count = num_bindings;
++   layout->host_copyable = num_bindings > 0;
+
+    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
+       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
+@@ -231,6 +266,9 @@ kk_CreateDescriptorSetLayout(VkDevice device,
+       kk_descriptor_stride_align_for_type(binding->descriptorType, type_list,
+                                           &stride, &alignment);
+
++      if (!kk_host_copy_binding(binding->descriptorType, type_list))
++         layout->host_copyable = false;
++
+       uint8_t max_plane_count = 1;
+
+       if (binding_has_immutable_samplers(binding)) {
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
+index a7c0c73..ff5455f 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.h
+@@ -55,6 +55,9 @@ struct kk_descriptor_set_layout {
+     * program when they are created (kk_shader.c) */
+    bool reduction_samplers;
+
++   /* Every binding has a self-contained representation in mapped_ptr. */
++   bool host_copyable;
++
+    /* Size of the descriptor buffer for this descriptor set */
+    /* Does not contain the size needed for variable count descriptors */
+    uint32_t non_variable_descriptor_buffer_size;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index be21de9..de4839f 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -233,6 +233,11 @@ kk_get_device_extensions(const struct kk_instance *instance,
+
+       .AMD_shader_image_load_store_lod = true,
+       .AMD_buffer_marker = true,
++
++      /* Squark's paired vkd3d-proton build understands this private layout
++       * contract. Do not expose the mapping to other clients by default. */
++      .VALVE_descriptor_set_host_mapping =
++         strcmp(debug_get_option("VKD3D_SQUARK_HOST_COPY", "0"), "1") == 0,
+    };
+ }
+
+@@ -399,5 +404,8 @@ kk_get_device_features(
+       /* VK_EXT_mutable_descriptor_type */
+       .mutableDescriptorType = true,
+
++      .descriptorSetHostMapping =
++         supported_extensions->VALVE_descriptor_set_host_mapping,
++
+       /* VK_KHR_maintenance7 */
+       .maintenance7 = true,
