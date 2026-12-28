@@ -70,7 +70,7 @@ struct d3d12_command_list {
     struct d3d12_pipeline_state *state;
     struct d3d12_rtv_desc rtvs[8], dsv;
 };
-""" + meta + function(device, "vkd3d_squark_om_enabled") + "\n".join(
+""" + meta + function(device, "vkd3d_squark_graphics_option") + function(device, "vkd3d_squark_om_enabled") + "\n".join(
     function(command, name) for name in ("squark_om_safe_pipeline", "squark_om_same_view", "squark_om_can_reuse")
 ) + r"""
 static int total;

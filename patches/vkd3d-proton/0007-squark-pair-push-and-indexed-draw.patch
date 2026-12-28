@@ -1,0 +1,261 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 1435a859..179c0010 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6442,8 +6442,29 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
+     return true;
+ }
+
++/* Only the direct indexed draw can supply this stack object. Never leave
++ * pending work on a command list or across an API return. */
++struct squark_indexed_draw
++{
++    VkDrawIndexedIndirectCommand args;
++    bool issued;
++};
++
++/* Test only when a push is actually about to be emitted. Updating the
++ * graphics pipeline may have already ended the pass. */
++static bool squark_can_pair_draw(const struct d3d12_command_list *list)
++{
++#ifdef VKD3D_ENABLE_PROFILING
++    return false;
++#else
++    return (list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE) && !list->active_queries_count &&
++            !list->predication.fallback_enabled;
++#endif
++}
++
+ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_command_list *list,
+-        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages)
++        struct vkd3d_pipeline_bindings *bindings, VkPipelineLayout layout, VkShaderStageFlags push_stages,
++        struct squark_indexed_draw *draw)
+ {
+     const struct d3d12_root_signature *root_signature = bindings->root_signature;
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+@@ -6462,8 +6483,17 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
+         table_offsets[table->table_index] = bindings->descriptor_tables[root_parameter_index];
+     }
+
+-    /* Set descriptor offsets */
+-    if (push_stages)
++    /* Only combine an actual push. Unchanged tables, push UBOs and zero
++     * stages must leave the draw to the caller. */
++    if (draw && push_stages && vk_procs->vkCmdPushDrawIndexedSQUARK1 && squark_can_pair_draw(list))
++    {
++        VK_CALL(vkCmdPushDrawIndexedSQUARK1(list->cmd.vk_command_buffer, layout, push_stages,
++                root_signature->descriptor_table_offset, root_signature->descriptor_table_count * sizeof(uint32_t),
++                table_offsets, &draw->args));
++        draw->issued = true;
++        SQUARK_CENSUS(PUSH_DRAW_PAIRS, 1);
++    }
++    else if (push_stages)
+     {
+         VK_CALL(vkCmdPushConstants(list->cmd.vk_command_buffer,
+                 layout, push_stages,
+@@ -6867,7 +6897,8 @@ static void d3d12_command_list_update_hoisted_descriptors(struct d3d12_command_l
+     bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
+ }
+
+-static void d3d12_command_list_update_descriptors(struct d3d12_command_list *list)
++static void d3d12_command_list_update_descriptors(struct d3d12_command_list *list,
++        struct squark_indexed_draw *draw)
+ {
+     struct vkd3d_pipeline_bindings *bindings = d3d12_command_list_get_bindings(list, list->active_pipeline_type);
+     const struct d3d12_root_signature *rs = bindings->root_signature;
+@@ -6917,7 +6948,7 @@ static void d3d12_command_list_update_descriptors(struct d3d12_command_list *lis
+             d3d12_command_list_update_root_constants(list, bindings, layout, push_stages);
+
+         if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
+-            d3d12_command_list_update_descriptor_table_offsets(list, bindings, layout, push_stages);
++            d3d12_command_list_update_descriptor_table_offsets(list, bindings, layout, push_stages, draw);
+     }
+ }
+
+@@ -6955,7 +6986,7 @@ static void d3d12_command_list_update_descriptors_post_indirect_buffer(struct d3
+     if (d3d12_device_uses_descriptor_buffers(list->device))
+         list->descriptor_heap.buffers.heap_dirty = true;
+     d3d12_command_list_invalidate_root_parameters(list, bindings, true, NULL);
+-    d3d12_command_list_update_descriptors(list);
++    d3d12_command_list_update_descriptors(list, NULL);
+
+     /* Restore state. */
+     bindings->root_descriptor_dirty_mask = old_root_descriptor_dirty_mask;
+@@ -6978,7 +7009,7 @@ static bool d3d12_command_list_update_compute_state(struct d3d12_command_list *l
+         return false;
+
+     d3d12_command_list_check_pre_compute_barrier(list, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+-    d3d12_command_list_update_descriptors(list);
++    d3d12_command_list_update_descriptors(list, NULL);
+
+ #ifdef VKD3D_ENABLE_PROFILING
+     vkd3d_timestamp_profiler_mark_pre_command(list->device->timestamp_profiler, list);
+@@ -6998,7 +7029,7 @@ static bool d3d12_command_list_update_raygen_state(struct d3d12_command_list *li
+     /* DXR uses compute bind point for descriptors, we will redirect internally to
+      * raygen bind point in Vulkan. */
+     d3d12_command_list_check_pre_compute_barrier(list, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR);
+-    d3d12_command_list_update_descriptors(list);
++    d3d12_command_list_update_descriptors(list, NULL);
+
+     /* If we have a static sampler set for local root signatures, bind it now.
+      * Don't bother with dirty tracking of this for time being.
+@@ -7332,8 +7363,8 @@ static void d3d12_command_list_check_render_pass_barrier(struct d3d12_command_li
+     }
+ }
+
+-static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list,
+-        enum vkd3d_pipeline_type pipeline_type)
++static bool d3d12_command_list_begin_render_pass_draw(struct d3d12_command_list *list,
++        enum vkd3d_pipeline_type pipeline_type, struct squark_indexed_draw *draw)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct d3d12_graphics_pipeline_state *graphics;
+@@ -7350,7 +7381,7 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
+     if (list->dynamic_state.dirty_flags)
+         d3d12_command_list_update_dynamic_state(list);
+
+-    d3d12_command_list_update_descriptors(list);
++    d3d12_command_list_update_descriptors(list, draw);
+
+     if (list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE)
+     {
+@@ -7397,6 +7428,12 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
+     return true;
+ }
+
++static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list,
++        enum vkd3d_pipeline_type pipeline_type)
++{
++    return d3d12_command_list_begin_render_pass_draw(list, pipeline_type, NULL);
++}
++
+ static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_command_list *list)
+ {
+     struct d3d12_graphics_pipeline_state *graphics = &list->state->graphics;
+@@ -7747,6 +7784,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
++    struct squark_indexed_draw draw = {{index_count_per_instance, instance_count, start_vertex_location,
++            base_vertex_location, start_instance_location}, false};
+
+     SQUARK_CENSUS(DRAW_INDEXED, 1);
+
+@@ -7771,7 +7810,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+             return;
+     }
+
+-    if (!d3d12_command_list_begin_render_pass(list, VKD3D_PIPELINE_TYPE_GRAPHICS))
++    if (!d3d12_command_list_begin_render_pass_draw(list, VKD3D_PIPELINE_TYPE_GRAPHICS, &draw))
+     {
+         WARN("Failed to begin render pass, ignoring draw call.\n");
+         return;
+@@ -7781,11 +7820,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+
+     d3d12_command_list_check_index_buffer_strip_cut_value(list);
+
+-    if (!list->predication.fallback_enabled)
++    if (list->predication.fallback_enabled)
++        VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
++    else if (!draw.issued)
+         VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, index_count_per_instance,
+                 instance_count, start_vertex_location, base_vertex_location, start_instance_location));
+-    else
+-        VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
+
+     VKD3D_BREADCRUMB_AUX32(index_count_per_instance);
+     VKD3D_BREADCRUMB_AUX32(instance_count);
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index bbb4ccc6..00e3dc34 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -2670,6 +2670,15 @@ static void vkd3d_trace_physical_device_features(const struct vkd3d_physical_dev
+     TRACE("    smoothLines: %u\n", info->line_rasterization_features.smoothLines);
+ }
+
++static bool vkd3d_squark_graphics_option(const char *name)
++{
++    char app[VKD3D_PATH_MAX], option[16];
++
++    if (vkd3d_get_env_var(name, option, sizeof(option)))
++        return !strcmp(option, "1");
++    return vkd3d_get_program_name(app) && !ascii_strcasecmp(app, "FlightSimulator2024.exe");
++}
++
+ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
+         const struct vkd3d_device_create_info *create_info,
+         uint32_t *device_extension_count, bool *user_extension_supported)
+@@ -2710,12 +2719,8 @@ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
+             create_info->optional_device_extension_count,
+             user_extension_supported, vulkan_info, "device");
+
+-    if (vulkan_info->VALVE_descriptor_set_host_mapping)
+-    {
+-        char option[16];
+-        if (!vkd3d_get_env_var("VKD3D_SQUARK_HOST_COPY", option, sizeof(option)) || strcmp(option, "1"))
+-            vulkan_info->VALVE_descriptor_set_host_mapping = false;
+-    }
++    if (vulkan_info->VALVE_descriptor_set_host_mapping && !vkd3d_squark_graphics_option("VKD3D_SQUARK_HOST_COPY"))
++        vulkan_info->VALVE_descriptor_set_host_mapping = false;
+
+     if (get_spec_version(vk_extensions, count, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) < 3)
+         vulkan_info->EXT_vertex_attribute_divisor = false;
+@@ -3683,6 +3688,13 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
+
+     device->vk_device = vk_device;
+
++#ifndef VKD3D_ENABLE_PROFILING
++    if (!strcmp(device->device_info.vulkan_1_2_properties.driverName, "KosmicKrisp") &&
++            vkd3d_squark_graphics_option("VKD3D_SQUARK_PUSH_DRAW"))
++        device->vk_procs.vkCmdPushDrawIndexedSQUARK1 =
++                (PFN_vkCmdPushDrawIndexedSQUARK1)VK_CALL(vkGetDeviceProcAddr(vk_device, "vkCmdPushDrawIndexedSQUARK1"));
++#endif
++
+     if (FAILED(hr = d3d12_device_create_vkd3d_queues(device, &device_queue_info)))
+     {
+         ERR("Failed to create queues, hr %#x.\n", hr);
+@@ -10003,11 +10015,7 @@ static void d3d12_device_reserve_internal_sparse_queue(struct d3d12_device *devi
+
+ static bool vkd3d_squark_om_enabled(void)
+ {
+-    char app[VKD3D_PATH_MAX], option[16];
+-
+-    if (vkd3d_get_env_var("VKD3D_SQUARK_OM_REUSE", option, sizeof(option)))
+-        return !strcmp(option, "1");
+-    return vkd3d_get_program_name(app) && !ascii_strcasecmp(app, "FlightSimulator2024.exe");
++    return vkd3d_squark_graphics_option("VKD3D_SQUARK_OM_REUSE");
+ }
+
+ static HRESULT d3d12_device_init(struct d3d12_device *device,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index fa81d2e4..ab71d622 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -106,6 +106,10 @@ struct vkd3d_vk_instance_procs
+ #include "vulkan_procs.h"
+ };
+
++/* Squark's synchronous Wine extension. Both pointers expire on return. */
++typedef void (VKAPI_PTR *PFN_vkCmdPushDrawIndexedSQUARK1)(VkCommandBuffer, VkPipelineLayout,
++        VkShaderStageFlags, uint32_t, uint32_t, const void *, const VkDrawIndexedIndirectCommand *);
++
+ struct vkd3d_vk_device_procs
+ {
+ #define VK_INSTANCE_PFN     DECLARE_VK_PFN
+@@ -113,6 +117,7 @@ struct vkd3d_vk_device_procs
+ #define VK_DEVICE_PFN       DECLARE_VK_PFN
+ #define VK_DEVICE_EXT_PFN   DECLARE_VK_PFN
+ #include "vulkan_procs.h"
++    PFN_vkCmdPushDrawIndexedSQUARK1 vkCmdPushDrawIndexedSQUARK1;
+ };
+ #undef DECLARE_VK_PFN
+
+@@ -6700,7 +6705,7 @@ static inline void vkd3d_mapped_memory_range_align(const struct d3d12_device *de
+     X(MAKE_RESIDENT) X(ENQUEUE_MAKE_RESIDENT) X(EVICT) X(SET_RESIDENCY_PRIORITY) \
+     X(CREATE_SHARED_HANDLE) X(OPEN_SHARED_HANDLE) \
+     X(CREATE_SWAPCHAIN) X(SWAPCHAIN_CHANGE_PROPERTIES) X(SET_FRAME_LATENCY) X(GET_FRAME_LATENCY_EVENT) \
+-    X(CHECK_FEATURE_SUPPORT) X(OM_REUSED) X(OM_UNSAFE_PIPELINE)
++    X(CHECK_FEATURE_SUPPORT) X(OM_REUSED) X(OM_UNSAFE_PIPELINE) X(PUSH_DRAW_PAIRS)
+
+ enum squark_census_counter
+ {

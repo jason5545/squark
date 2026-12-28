@@ -13,7 +13,8 @@
 | `vkd3d-proton/0003-…` | 接在 0002 後面 | `VKD3D_SQUARK_CENSUS=1`（預設關）：數一個程式用了哪些 D3D12 功能（draw、barrier、copy、query、描述元、PSO、格式……），寫成文字檔（紀錄 25.62 的普查局）。關著時每個點一次不太會成立的全域檢查 |
 | `vkd3d-proton/0004-…` | 接在 0003 後面 | 配合 FEX 0043：`vkd3d_squark_native_fpcr` 清掉 FEX 留在 FPCR 的 JIT 位元（0x9f06，跟 Wine 0070 一樣），`VK_CALL` 和除錯輸出（`vkd3d_dbg_printf`、`vkd3d_dbg_vsprintf`）先呼叫它。這樣 `fpcrscan.py` 走到它就停，`CopyDescriptorsSimple`、`SetGraphicsRootDescriptorTable`、`CreateConstantBufferView` 這類才能列進不切換的名單（紀錄 25.79）。原生呼叫者（FPCR 裡沒有那些位元）只多一個 `mrs` 和分支 |
 | `vkd3d-proton/0005-…` | 接在 0004 後面。模擬器重複指定相同的 RTV／DSV 時，符合條件就沿用目前的 render pass。`VKD3D_SQUARK_OM_REUSE=0` 關閉，重播程式要用 `=1` 開啟。用 0003 普查的 `OM_REUSED` 查看實際略過次數。 |
-| `vkd3d-proton/0006-…` | 接在 0005 後面 | 搭配 KK 0021，符合條件的資源描述元由 vkd3d 直接複製。實驗開關 `VKD3D_SQUARK_HOST_COPY=1`，預設關閉。 |
+| `vkd3d-proton/0006-…` | 接在 0005 後面 | 搭配 KK 0021，符合條件的資源描述元由 vkd3d 直接複製。0023 與 0007 起，模擬器預設開啟。 |
+| `vkd3d-proton/0007-…` | 接在 0006 後面 | 配合 Squark Wine 0080，同步送出資源表偏移和直接索引繪製。模擬器預設啟用這項與直接複製。 |
 
 | `notproton/0001-…` | NotProton `4df944f`（上游 main，11/3） | 把 payload 的 `steamac/`（`tools/np-build/build-notproton.sh` 收進去）寫進 FEX runner 並驗證（`SteamacOverlay.swift`）；圖形後端多一個「vkd3d-proton + KosmicKrisp」（`CX_GRAPHICS_BACKEND=vkd3d`）；其他 FEX 遊戲的 Vulkan 經 loader 照舊走 MoltenVK；元件換了就讓 prefix 重跑 wine.inf；關掉 Sparkle 自動更新。等於 fork `jason5545/NotProton-steamac` 分支 `steamac` 的 `227fd2f` |
 
@@ -47,8 +48,9 @@
 | `0018-…synchronize-encoder-diagnostics` | 0005 和 0016 改用 `pthread_once` 讀取 `MESA_KK_ENCODER_LOG`，避免多條執行緒在第一次呼叫時同時寫入快取。 |
 | `0019-…batch-direct-triangle-tessellation` | 把多筆曲面細分的前置計算分成五個階段，沿用 steamac 0044 的 `pre_gfx`。只在 vkd3d 回報的程式名稱為 `FlightSimulator2024.exe` 時預設開啟。重播程式要設 `SQUARK_KK_TESS_BATCH=1`。 |
 | `0020-…opt-in-dispatch-timestamps` | 選用的 Metal 命令緩衝區與逐筆 Dispatch 計時。預設關閉，搭配 `tools/kk-build/dispatch-times.py`。 |
-| `0021-…descriptor-host-mapping` | 搭配 vkd3d-proton 0006，讓 CPU 直接存取可逐位元組複製的描述元。預設關閉。 |
-| `0022-…compact-root-uploads` | `SQUARK_KK_COMPACT_ROOT=1` 開啟較短的根描述表上傳，並省去重複綁定相同位址。預設關閉。 |
+| `0021-…descriptor-host-mapping` | 搭配 vkd3d-proton 0006，讓 CPU 直接存取可逐位元組複製的描述元。預設值見 0023。 |
+| `0022-…compact-root-uploads` | `SQUARK_KK_COMPACT_ROOT=1` 開啟較短的根描述表上傳，並省去重複綁定相同位址。預設值見 0023。 |
+| `0023-…enable-host-copy-and-compact-roots-for-msfs` | vkd3d 回報 `FlightSimulator2024.exe` 時，0021、0022 預設開啟。 |
 
 ### 0019 的適用範圍與驗證
 
@@ -83,6 +85,16 @@ Metal 只對「透過帶 `raster_order_group` 屬性的參數」做的存取保�
 零值區移到動態緩衝區之前，短表仍包含越界讀取用的 32 個零位元組和記憶體屏障會讀的 `dynamic_buffers[0].zero`。**開關兩組共用新的欄位位置**。快取格式升到 3，避免載入仍使用舊偏移的著色器。首次使用這版時需要重建快取。
 
 `python3 tools/kk-build/test-compact-root.py <已建置的 Mesa build 目錄>` 直接編入 KK 上傳函式，在 CPU 上用模擬的記憶體和參數表比對開關兩組，另以最佳化版本交錯計時。開啟後的中位數須較低，且須贏過半數的配對。實際重播時另用 `MESA_KK_DEBUG=cbs` 查 `root uploads`、`short` 和 `skipped-binds`，計時時關閉診斷。驗證畫面要同時和改版前比對，單比開關兩組無法排除欄位移動造成的問題。
+
+### 0023、vkd3d-proton 0007 與 Wine 0080
+
+模擬器在 vkd3d ＋ KosmicKrisp 上預設啟用三項最佳化。個別設成 `0` 關閉，`1` 開啟。其他程式預設關閉。使用 Steam 啟動選項時，前兩個 VKD3D 變數可以直接傳，KK 的開關寫成 `HADRON_ENV_SQUARK_KK_COMPACT_ROOT=0`。
+
+- `VKD3D_SQUARK_PUSH_DRAW` 讓 vkd3d 在繪製階段已開始、沒有進行中的查詢、不需要條件繪製替代路徑、實際要傳描述表偏移時，透過 Wine 的 `vkCmdPushDrawIndexedSQUARK1` 送出一對指令。兩筆在 Unix 端仍依序呼叫，資料在同一次呼叫返回前用完。只有實際送完才略過外層的繪製。profiling 建置和沒有對應 Wine 入口的環境維持原路徑。可用普查的 `PUSH_DRAW_PAIRS` 確認命中。
+- `VKD3D_SQUARK_HOST_COPY` 控制描述元直接複製。僅改 KK 或僅改 vkd3d 時，兩端沒有同意使用映射就會走原路。
+- `SQUARK_KK_COMPACT_ROOT` 控制根描述表上傳長度和重複綁定。關閉時仍要使用配合新版配置的著色器。
+
+[CPU 測試](../tools/vk-push-draw/)會模擬 Vulkan 驅動，測量 Wine 邊界及 vkd3d 選路，不能用來推算整幀或實飛 FPS。
 
 ## sdl/
 

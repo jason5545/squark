@@ -1,0 +1,38 @@
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 1f8c4c2..66e0b58 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -391,7 +391,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                     !strcasecmp(app->app_name, "FlightSimulator2024.exe") &&
+                     !strcmp(app->engine_name, "vkd3d");
+    dev->batch_tess = debug_get_bool_option("SQUARK_KK_TESS_BATCH", simulator);
+-   dev->compact_roots = debug_get_bool_option("SQUARK_KK_COMPACT_ROOT", false);
++   dev->compact_roots = debug_get_bool_option("SQUARK_KK_COMPACT_ROOT", simulator);
+
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index ecfd585..cfdf1ad 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -45,6 +45,12 @@ kk_get_device_extensions(const struct kk_instance *instance,
+                          const struct kk_physical_device *pdev,
+                          struct vk_device_extension_table *ext)
+ {
++   const struct vk_app_info *app = &instance->vk.app_info;
++   const bool simulator = app->app_name && app->engine_name &&
++                          !strcasecmp(app->app_name, "FlightSimulator2024.exe") &&
++                          !strcmp(app->engine_name, "vkd3d");
++   const char *host_copy = debug_get_option("VKD3D_SQUARK_HOST_COPY", NULL);
++
+    *ext = (struct vk_device_extension_table){
+       /* Vulkan 1.1 */
+       .KHR_16bit_storage = true,
+@@ -237,6 +243,6 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       /* Squark's paired vkd3d-proton build understands this private layout
+        * contract. Do not expose the mapping to other clients by default. */
+       .VALVE_descriptor_set_host_mapping =
+-         strcmp(debug_get_option("VKD3D_SQUARK_HOST_COPY", "0"), "1") == 0,
++         host_copy ? !strcmp(host_copy, "1") : simulator,
+    };
+ }
