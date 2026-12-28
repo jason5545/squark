@@ -1,0 +1,363 @@
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -46,6 +46,9 @@
+ mtl_counter_heap *mtl_new_timestamp_counter_heap(mtl_device *dev,
+                                                  uint32_t count);
+
++void mtl_read_timestamps(mtl_counter_heap *heap, uint32_t first,
++                         uint32_t count, uint64_t *ticks);
++
+ /* Resource queries */
+ void mtl_heap_buffer_size_and_align_with_length(mtl_device *device,
+                                                 uint64_t *size_B,
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -199,6 +199,19 @@
+    @autoreleasepool {
+       id<MTLDevice> device = (id<MTLDevice>)dev;
+       return [device queryTimestampFrequency];
++   }
++}
++
++void
++mtl_read_timestamps(mtl_counter_heap *heap, uint32_t first,
++                    uint32_t count, uint64_t *ticks)
++{
++   @autoreleasepool {
++      id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
++      NSData *data = [h resolveCounterRange:NSMakeRange(first, count)];
++      static_assert(sizeof(MTL4TimestampHeapEntry) == sizeof(*ticks), "timestamp");
++      if (data && data.length == count * sizeof(*ticks))
++         memcpy(ticks, data.bytes, data.length);
+    }
+ }
+
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -108,6 +108,12 @@
+    return NULL;
+ }
+
++void
++mtl_read_timestamps(mtl_counter_heap *heap, uint32_t first,
++                    uint32_t count, uint64_t *ticks)
++{
++}
++
+ /* Resource queries */
+ void
+ mtl_heap_buffer_size_and_align_with_length(mtl_device *device, uint64_t *size_B,
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -394,6 +394,12 @@
+
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;
++   const char *timing = debug_get_option("SQUARK_KK_TIMING", "");
++   bool dispatch = !strcmp(timing, "dispatch");
++   dev->timing_enabled = dispatch || !strcmp(timing, "cb");
++   dev->timing_frequency = dispatch ? mtl_device_timestamp_frequency(dev->mtl_handle) : 0;
++   if (dispatch && !dev->timing_frequency)
++      fprintf(stderr, "SQERR no GPU timestamp frequency\n");
+    dev->vk.command_buffer_ops = &kk_cmd_buffer_ops;
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
+    dev->vk.get_timestamp = kk_get_timestamp;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -139,6 +139,8 @@
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
++   bool timing_enabled;
++   uint64_t timing_frequency;
+    bool batch_tess;
+    util_once_flag tess_heap_once;
+    struct kk_bo *tess_heap;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -379,6 +379,7 @@
+    struct util_dynarray minmax_uab_sets;
+
+    /* What the command buffer encoded, for command queue errors (kk_queue) */
++   struct kk_timing *timing;
+    struct kk_cb_record record;
+ };
+
+@@ -418,6 +419,13 @@
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_pre_gfx(struct kk_cmd_buffer *cmd);
+ void kk_cmd_count_ts_writes(struct kk_cmd_buffer *cmd, uint32_t writes);
++struct kk_timing *kk_timing_begin(struct kk_cmd_buffer *cmd,
++                                  const struct kk_dispatch_record *shape);
++void kk_timing_end(struct kk_timing *timing, mtl_compute_encoder *enc);
++void kk_timing_free(struct kk_timing *timing);
++void kk_timing_submit(struct kk_cmd_buffer *cmd,
++                      mtl_feedback_handler_callback *callback, void **userdata);
++
+ void kk_flush_tess_batch(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ bool kk_cmd_land_ts_resolves(struct kk_cmd_buffer *cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -77,6 +77,10 @@
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
++   if (cmd->timing) {
++      kk_timing_free(cmd->timing);
++      cmd->timing = NULL;
++   }
+    kk_cmd_release_timestamps(cmd);
+    util_dynarray_clear(&cmd->minmax_uab_sets);
+    kk_cmd_release_cmd_bufs(cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -21,7 +21,8 @@
+  * nothing can be dispatched, and the command buffer carries the error
+  * (kk_cmd_shader_pipeline). */
+ static bool
+-kk_flush_compute_state(struct kk_cmd_buffer *cmd, struct kk_dispatch_record *shape)
++kk_flush_compute_state(struct kk_cmd_buffer *cmd, struct kk_dispatch_record *shape,
++                       struct kk_timing **timing)
+ {
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+
+@@ -51,6 +52,8 @@
+    shape->local[1] = local.y;
+    shape->local[2] = local.z;
+    kk_cb_record_dispatch(&cmd->record, shape);
++   if (unlikely(kk_cmd_buffer_device(cmd)->timing_frequency))
++      *timing = kk_timing_begin(cmd, shape);
+    return true;
+ }
+
+@@ -96,6 +99,7 @@
+
+    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    struct mtl_size local_size = cs->info.cs.local_size;
++   struct kk_timing *timing = NULL;
+    struct kk_dispatch_record shape = {
+       .groups = {groupCountX, groupCountY, groupCountZ},
+    };
+@@ -117,7 +121,7 @@
+       kk_predicate_compute(cmd, patched.gpu, patched.gpu);
+
+       /* Flush compute state after predication dispatch */
+-      if (!kk_flush_compute_state(cmd, &shape))
++      if (!kk_flush_compute_state(cmd, &shape, &timing))
+          return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
+                                                      local_size);
+@@ -128,10 +132,12 @@
+          .z = groupCountZ * local_size.z,
+       };
+
+-      if (!kk_flush_compute_state(cmd, &shape))
++      if (!kk_flush_compute_state(cmd, &shape, &timing))
+          return;
+       mtl_dispatch_threads(encoder, grid_size, local_size);
+    }
++   if (unlikely(timing))
++      kk_timing_end(timing, encoder);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -150,6 +156,7 @@
+
+    struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
+    struct mtl_size local_size = cs->info.cs.local_size;
++   struct kk_timing *timing = NULL;
+    struct kk_dispatch_record shape = {
+       .indirect = true,
+       .indirect_addr = pInfo->addressRange.address,
+@@ -167,14 +174,16 @@
+       kk_predicate_compute(cmd, patched.gpu, pInfo->addressRange.address);
+
+       /* Flush compute state after predication dispatch */
+-      if (!kk_flush_compute_state(cmd, &shape))
++      if (!kk_flush_compute_state(cmd, &shape, &timing))
+          return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
+                                                      local_size);
+    } else {
+-      if (!kk_flush_compute_state(cmd, &shape))
++      if (!kk_flush_compute_state(cmd, &shape, &timing))
+          return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(
+          encoder, pInfo->addressRange.address, local_size);
+    }
++   if (unlikely(timing))
++      kk_timing_end(timing, encoder);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -125,6 +125,148 @@
+    return kk_ts_slots.heaps[slot / KK_TS_HEAP_MAX_ENTRIES];
+ }
+
++#define KK_TIMING_MAX 128u
++#define KK_TIMING_PAIRS (KK_TS_CHUNK / 2u)
++
++struct kk_timing_chunk {
++   mtl_counter_heap *heap;
++   uint16_t chunk;
++};
++
++struct kk_timing_sample {
++   struct kk_dispatch_record shape;
++   unsigned ordinal;
++};
++
++struct kk_timing {
++   mtl_feedback_handler_callback callback;
++   void *userdata;
++   uint64_t frequency;
++   unsigned draws, dispatches, renders, computes;
++   unsigned count;
++   struct kk_timing_chunk chunks[KK_TIMING_MAX / KK_TIMING_PAIRS];
++   struct kk_timing_sample samples[];
++};
++
++static uint32_t
++kk_timing_first(const struct kk_timing_chunk *chunk)
++{
++   return chunk->chunk * KK_TS_CHUNK % KK_TS_HEAP_MAX_ENTRIES;
++}
++
++void
++kk_timing_free(struct kk_timing *timing)
++{
++   if (timing->count) {
++      simple_mtx_lock(&kk_ts_slots.mutex);
++      for (unsigned i = 0; i < DIV_ROUND_UP(timing->count, KK_TIMING_PAIRS); ++i)
++         kk_ts_slots.free[kk_ts_slots.free_count++] = timing->chunks[i].chunk;
++      simple_mtx_unlock(&kk_ts_slots.mutex);
++   }
++   free(timing);
++}
++
++struct kk_timing *
++kk_timing_begin(struct kk_cmd_buffer *cmd, const struct kk_dispatch_record *shape)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (cmd->record.dispatches > KK_TIMING_MAX ||
++       (cmd->timing && cmd->timing->count >= KK_TIMING_MAX))
++      return NULL;
++
++   if (!cmd->timing) {
++      cmd->timing = calloc(1, sizeof(*cmd->timing) +
++                              KK_TIMING_MAX * sizeof(struct kk_timing_sample));
++      if (!cmd->timing)
++         return NULL;
++   }
++   struct kk_timing *t = cmd->timing;
++   unsigned i = t->count;
++   struct kk_timing_chunk *chunk = &t->chunks[i / KK_TIMING_PAIRS];
++   if (i % KK_TIMING_PAIRS == 0) {
++      if (!kk_ts_take_chunk(dev, &chunk->chunk))
++         return NULL;
++      chunk->heap = kk_ts_slots.heaps[chunk->chunk * KK_TS_CHUNK /
++                                      KK_TS_HEAP_MAX_ENTRIES];
++   }
++
++   t->samples[i].ordinal = cmd->record.dispatches;
++   t->samples[i].shape = *shape;
++   t->count++;
++   uint32_t index = kk_timing_first(chunk) + 2u * (i % KK_TIMING_PAIRS);
++   mtl_compute_write_timestamp(cmd->metal.compute, chunk->heap, index);
++   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
++                                    MTL_STAGE_DISPATCH);
++   return t;
++}
++
++void
++kk_timing_end(struct kk_timing *t, mtl_compute_encoder *enc)
++{
++   unsigned i = t->count - 1;
++   const struct kk_timing_chunk *chunk = &t->chunks[i / KK_TIMING_PAIRS];
++   uint32_t index = kk_timing_first(chunk) + 2u * (i % KK_TIMING_PAIRS) + 1;
++   mtl_compute_write_timestamp(enc, chunk->heap, index);
++}
++
++static void
++kk_timing_complete(struct mtl_feedback_data *data)
++{
++   struct kk_timing *t = data->user_data;
++   bool ok = data->error == MTL_COMMAND_QUEUE_ERROR_NONE;
++   fprintf(stderr, "SQCB %" PRIu64 " %.9f %.9f %u %u %u %u %u %" PRIu64 " %u\n",
++           data->tag, data->gpu_start, data->gpu_end, t->draws, t->dispatches,
++           t->renders, t->computes, t->count, t->frequency, ok ? 1u : 0u);
++
++   for (unsigned base = 0; base < t->count; base += KK_TIMING_PAIRS) {
++      const struct kk_timing_chunk *c = &t->chunks[base / KK_TIMING_PAIRS];
++      unsigned n = MIN2(t->count - base, KK_TIMING_PAIRS);
++      uint64_t ticks[KK_TS_CHUNK] = {0};
++      if (ok)
++         mtl_read_timestamps(c->heap, kk_timing_first(c), n * 2u, ticks);
++      for (unsigned i = 0; i < n; ++i) {
++         const struct kk_timing_sample *s = &t->samples[base + i];
++         const struct kk_dispatch_record *r = &s->shape;
++         fprintf(stderr, "SQDP %" PRIu64 " %u %08x %u %u %u %u %u %u %u "
++                 "%" PRIu64 " %" PRIu64 "\n",
++                 data->tag, s->ordinal, r->hash, r->indirect ? 1u : 0u,
++                 r->groups[0], r->groups[1], r->groups[2], r->local[0],
++                 r->local[1], r->local[2], ticks[2 * i], ticks[2 * i + 1]);
++      }
++   }
++   mtl_feedback_handler_callback callback = t->callback;
++   data->user_data = t->userdata;
++   kk_timing_free(t);
++   callback(data);
++}
++
++void
++kk_timing_submit(struct kk_cmd_buffer *cmd, mtl_feedback_handler_callback *callback,
++                 void **userdata)
++{
++   struct kk_timing *t = cmd->timing;
++   if (!t && !cmd->record.draws && !cmd->record.dispatches && !cmd->record.render_passes)
++      return;
++   if (!t) {
++      t = calloc(1, sizeof(*t));
++      if (!t) {
++         fprintf(stderr, "SQERR no timing record\n");
++         return;
++      }
++   }
++
++   cmd->timing = NULL;
++   t->draws = cmd->record.draws;
++   t->dispatches = cmd->record.dispatches;
++   t->renders = cmd->record.render_passes;
++   t->computes = cmd->record.compute_encoders;
++   t->frequency = kk_cmd_buffer_device(cmd)->timing_frequency;
++   t->callback = *callback;
++   t->userdata = *userdata;
++   *callback = kk_timing_complete;
++   *userdata = t;
++}
++
+ struct kk_query_report {
+    uint64_t value;
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -515,6 +515,8 @@
+    }
+
+    mtl_commit_options *options = mtl_new_commit_options();
++   if (unlikely(kk_queue_device(queue)->timing_enabled))
++      kk_timing_submit(cmd, &callback, &user_data);
+    mtl_commit_options_add_feedback_handler(options, callback, user_data, seq);
+
+    /* The recording's Metal command buffers in order, a render encoder's

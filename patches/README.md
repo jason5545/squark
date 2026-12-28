@@ -12,14 +12,21 @@
 | `vkd3d-proton/0002-…` | 接在 0001 後面 | `VKD3D_SQUARK_RT_NOCAST=1`（預設關）：不是 TYPELESS、不是 UAV、沒指定 castable 格式的 render target，格式清單只留自己和 sRGB 雙胞胎，不再放 D3D12 轉型規則允許的 UINT／SINT 等。配合 `kk/0013`，R8G8B8A8_UNORM、R10G10B10A2_UNORM 這類 RT 拿回 Apple 的無損壓縮（離線 −40%，紀錄 25.56）。程式真的開了轉型 view 時，KosmicKrisp 會印 `kk: view as …` |
 | `vkd3d-proton/0003-…` | 接在 0002 後面 | `VKD3D_SQUARK_CENSUS=1`（預設關）：數一個程式用了哪些 D3D12 功能（draw、barrier、copy、query、描述元、PSO、格式……），寫成文字檔（紀錄 25.62 的普查局）。關著時每個點一次不太會成立的全域檢查 |
 | `vkd3d-proton/0004-…` | 接在 0003 後面 | 配合 FEX 0043：`vkd3d_squark_native_fpcr` 清掉 FEX 留在 FPCR 的 JIT 位元（0x9f06，跟 Wine 0070 一樣），`VK_CALL` 和除錯輸出（`vkd3d_dbg_printf`、`vkd3d_dbg_vsprintf`）先呼叫它。這樣 `fpcrscan.py` 走到它就停，`CopyDescriptorsSimple`、`SetGraphicsRootDescriptorTable`、`CreateConstantBufferView` 這類才能列進不切換的名單（紀錄 25.79）。原生呼叫者（FPCR 裡沒有那些位元）只多一個 `mrs` 和分支 |
+| `vkd3d-proton/0005-…` | 接在 0004 後面。模擬器重複指定相同的 RTV／DSV 時，符合條件就沿用目前的 render pass。`VKD3D_SQUARK_OM_REUSE=0` 關閉，重播程式要用 `=1` 開啟。用 0003 普查的 `OM_REUSED` 查看實際略過次數。 |
 
 | `notproton/0001-…` | NotProton `4df944f`（上游 main，11/3） | 把 payload 的 `steamac/`（`tools/np-build/build-notproton.sh` 收進去）寫進 FEX runner 並驗證（`SteamacOverlay.swift`）；圖形後端多一個「vkd3d-proton + KosmicKrisp」（`CX_GRAPHICS_BACKEND=vkd3d`）；其他 FEX 遊戲的 Vulkan 經 loader 照舊走 MoltenVK；元件換了就讓 prefix 重跑 wine.inf；關掉 Sparkle 自動更新。等於 fork `jason5545/NotProton-steamac` 分支 `steamac` 的 `227fd2f` |
 
 編法見 `tools/wine-advapi32/build.sh`、`tools/wine-msvproc/`、`tools/d3d-build/build-d3d.sh`（`ARCH=arm64ec` 編 ARM64EC）。
 
+### vkd3d-proton 0005 的限制
+
+預設只對 `FlightSimulator2024.exe` 開啟。每次都重新讀取描述元，核對資源、view、格式、尺寸、層數、取樣數及深度與模板的寫入權限。範圍限於單次取樣、VS＋PS、轉譯時兩個階段都沒有對應 UAV 的管線。舊快取缺少記號、直接索引 descriptor heap、模板測試、深度寫入、待處理的查詢或複製等都保留原路徑。已合併的 pass 切到不符合條件的圖形管線時先結束。沒有放寬其他同步規則。
+
+`tools/d3d-build/test-om-reuse.py <vkd3d-proton 原始碼目錄>` 取出實際判斷函式在主機測試。換 ARM64EC DLL 後一併重建 FEX 0043 的函式名單，讓 d3d12core 的時間戳、程式碼大小及函式位址對得上。
+
 ## kk/
 
-套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0019 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
+套在 Mesa `ce576c29ed` 加 fxgl/steamac v1.9.14 的 KosmicKrisp patch 0001–0098 之後（11/17 從 v1.9.7 的 0001–0077 升上來，Mesa commit 相同；steamac 的檔案由 `build-kk.sh fetch` 從 tag 下載）：`tools/kk-build/build-kk.sh prepare $PWD/patches/kk/00*.patch`（0001–0020 依序，路徑要寫絕對路徑）。`prepare` 先比對下載到的 steamac patch 跟 `build-kk.sh` 的 `rev_known`（v1.9.14 是 `8b63e1f8`），不同就停；換新 tag 時要把它的 rev 加進去。驗收：`KK_NAME=rel build-kk.sh repro` 跑 steamac 的重現測試（原生 Vulkan，約一分鐘，900 項 OK）；11/23 起整輪用驅動的預設設定，跟模擬器一樣，只有 `metal-diagnostics` 那項帶 `MESA_KK_ENCODER_LOG=1`，因為它要檢查的診斷 0005、0016 預設關著；`tools/gpu-bench/accept-kk.sh`；改到 shader 產生或畫面的，再用 harness 的 `gfxr` 重播模擬器錄檔逐像素比。`build-kk.sh` 另外把 Mesa 磁碟 shader 快取的預設上限編成 8 GB（`-Dshader-cache-max-size`，Mesa 原本 1 GB，MSFS 11/4 塞滿過；環境變數 `MESA_SHADER_CACHE_MAX_SIZE` 照樣能蓋）。
 
 | 檔案 | 內容 |
 |---|---|
@@ -38,6 +45,7 @@
 | `0017-…declare-registers-after-the-SSA-temporaries` | 我們的。steamac 0090 為了把超過 128 層的分支改寫成並排的區塊，把 NIR 暫存器改成在函式開頭宣告，位置排在 SSA 暫存值前面；原本印在函式主體的第一行，也就是暫存值後面。兩種寫法意思一樣，但 Metal 編出來的捨入不同：重播模擬器 30 幀的錄檔（4,224 個 shader，2,997 個有暫存器），每一幀都跟沒有 0090 時不同，單一通道最多差 10/255、一幀最多 2.9% 的像素，而且每次重播結果固定。改成排在暫存值後面：4,224 個 shader 的 MSL 文字跟沒有 0090 時相同，30 幀逐像素相同，steamac 的 `sentry-g-brackets` 四項照過。目的是讓跨版本的逐像素比對還能用 |
 | `0018-…synchronize-encoder-diagnostics` | 0005 和 0016 改用 `pthread_once` 讀取 `MESA_KK_ENCODER_LOG`，避免多條執行緒在第一次呼叫時同時寫入快取。 |
 | `0019-…batch-direct-triangle-tessellation` | 把多筆曲面細分的前置計算分成五個階段，沿用 steamac 0044 的 `pre_gfx`。只在 vkd3d 回報的程式名稱為 `FlightSimulator2024.exe` 時預設開啟。重播程式要設 `SQUARK_KK_TESS_BATCH=1`。 |
+| `0020-…opt-in-dispatch-timestamps` | 選用的 Metal 命令緩衝區與逐筆 Dispatch 計時。預設關閉，搭配 `tools/kk-build/dispatch-times.py`。 |
 
 ### 0019 的適用範圍與驗證
 
@@ -48,6 +56,13 @@
 `tools/kk-build/test-tess-batch.py ~/GitHub/msfs-src/kk/stage-rel/kosmickrisp_icd.json` 使用 steamac 的 `tess_components` 測試程式和著色器。以每筆不同的 push constant 和 firstInstance 畫 32 個色塊，檢查逐像素結果、兩種拆批條件、預設開關與強制開關。模擬器若有異常，可在啟動選項加 `HADRON_ENV_SQUARK_KK_TESS_BATCH=0` 停用批次。
 
 Metal 只對「透過帶 `raster_order_group` 屬性的參數」做的存取保證順序；從普通位址轉型拿到的貼圖 handle 或結構成員，屬性不會生效（M5 Max 實測：N 個重疊片段各做一次讀出加一寫回，只有經過參數的才剛好等於 N）。
+
+### 0020 的兩種計時方式
+
+- `SQUARK_KK_TIMING=cb` 只在提交完成後記錄 Metal 的 GPU 起訖時間、繪製、運算及 encoder 次數。比較 0005 開關時兩組都用這種模式。
+- `SQUARK_KK_TIMING=dispatch` 另在 Vulkan Dispatch 前後寫 Metal 精確時間戳，每個命令緩衝區最多 128 筆。在完成回呼中讀取並釋放專用的計數器區段。這會影響排程，只用來找出耗時的運算。它不包含驅動程式內部的曲面細分等輔助運算。
+- 每次重播的 stderr 分檔保存，執行 `tools/kk-build/dispatch-times.py <記錄檔>…`。每筆列出提交序號、Dispatch 順序、MSL 雜湊、工作群組數、群組大小及微秒數。間接呼叫不讀 GPU 上的群組數。缺樣、重複或時間戳異常都會報錯。`--ultra` 專供 12/28 的 4 幀錄檔，以 28 次運算接 14 筆繪製定位幀首，再找 3 筆繪製加 27 次運算和末段的 50 次運算。`work_ms` 是含繪製或運算的提交區間聯集，沒有包含純複製或提交間的空檔。
+- `tools/kk-build/test-dispatch-timing.py <Mesa 原始碼目錄>` 在 CPU 上模擬時間戳與回呼，檢查解析、錯誤處理及資源回收。
 
 ## sdl/
 

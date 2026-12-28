@@ -1,0 +1,267 @@
+diff --git a/include/vkd3d_shader.h b/include/vkd3d_shader.h
+index a42a14c7..44d74c2f 100644
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -85,6 +85,7 @@ enum vkd3d_shader_meta_flags
+     VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX = 1 << 24,
+     VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX_FP8 = 1 << 25,
+     VKD3D_SHADER_META_FLAG_FORCE_GRAPHICS_BARRIER_BEFORE_RENDER_PASS = 1 << 26,
++    VKD3D_SHADER_META_FLAG_SQUARK_NO_UAV = 1 << 27,
+ };
+
+ struct vkd3d_shader_meta
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index 253ce664..78cc7ce0 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -124,6 +124,7 @@ struct vkd3d_dxil_remap_userdata
+     const struct vkd3d_shader_interface_info *shader_interface_info;
+     const struct vkd3d_shader_interface_local_info *shader_interface_local_info;
+     unsigned int num_root_descriptors;
++    bool squark_has_uav;
+ };
+
+ struct vkd3d_dxil_remap_info
+@@ -402,10 +403,11 @@ static dxil_spv_bool dxil_uav_remap(void *userdata, const dxil_spv_uav_d3d_bindi
+                                     dxil_spv_uav_vulkan_binding *vk_binding)
+ {
+     const struct vkd3d_shader_interface_info *shader_interface_info;
+-    const struct vkd3d_dxil_remap_userdata *remap = userdata;
++    struct vkd3d_dxil_remap_userdata *remap = userdata;
+     unsigned int resource_flags, resource_flags_ssbo;
+     bool use_ssbo;
+
++    remap->squark_has_uav = true;
+     shader_interface_info = remap->shader_interface_info;
+     resource_flags_ssbo = dxil_resource_flags_from_kind(d3d_binding->d3d_binding.kind, true);
+     resource_flags = dxil_resource_flags_from_kind(d3d_binding->d3d_binding.kind, false);
+@@ -1274,6 +1276,7 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
+     remap_userdata.shader_interface_info = shader_interface_info;
+     remap_userdata.shader_interface_local_info = NULL;
+     remap_userdata.num_root_descriptors = num_root_descriptors;
++    remap_userdata.squark_has_uav = false;
+
+     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
+     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);
+@@ -1385,6 +1388,10 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
+     spirv->meta.cs_wave_size_max = wave_size_max;
+     spirv->meta.cs_wave_size_preferred = wave_size_preferred;
+
++    /* 只讓轉譯器確認過的階段通過。舊快取或替換的著色器都不推定安全。 */
++    if (!remap_userdata.squark_has_uav && !(spirv->meta.flags & VKD3D_SHADER_META_FLAG_REPLACED))
++        spirv->meta.flags |= VKD3D_SHADER_META_FLAG_SQUARK_NO_UAV;
++
+     vkd3d_shader_extract_feature_meta(spirv);
+     vkd3d_shader_dump_spirv_shader(hash, spirv);
+
+@@ -1582,6 +1589,7 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
+     remap_userdata.shader_interface_info = shader_interface_info;
+     remap_userdata.shader_interface_local_info = shader_interface_local_info;
+     remap_userdata.num_root_descriptors = num_root_descriptors;
++    remap_userdata.squark_has_uav = false;
+
+     dxil_spv_converter_set_root_constant_word_count(converter, root_constant_words);
+     dxil_spv_converter_set_root_descriptor_count(converter, num_root_descriptors);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index fcf8ae44..1435a859 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -5923,6 +5923,8 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
+     /* Initial state is considered unbound render targets.
+      * Also need to mark rendering_info as dirty. */
+     list->rendering_info.state_flags = 0;
++    list->squark_om_blocked = true;
++    list->squark_om_reused = false;
+     list->fb_width = limits->maxFramebufferWidth;
+     list->fb_height = limits->maxFramebufferHeight;
+     list->fb_layer_count = limits->maxFramebufferLayers;
+@@ -6304,6 +6306,33 @@ static void d3d12_command_list_check_vbo_alignment(struct d3d12_command_list *li
+     }
+ }
+
++static bool squark_om_safe_pipeline(const struct d3d12_pipeline_state *state)
++{
++    const struct d3d12_graphics_pipeline_state *g;
++    unsigned int i;
++
++    if (!state || state->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS || !state->root_signature ||
++            (state->root_signature->d3d12_flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
++        return false;
++
++    g = &state->graphics;
++    if (g->stage_flags != (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) ||
++            g->stage_count != 2 || g->xfb_buffer_count || g->ds_desc.depthWriteEnable ||
++            g->ds_desc.stencilTestEnable || g->ms_desc.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
++        return false;
++
++    for (i = 0; i < g->stage_count; ++i)
++    {
++        uint32_t flags = g->code[i].meta.flags;
++        if (!(flags & VKD3D_SHADER_META_FLAG_SQUARK_NO_UAV) ||
++                (flags & (VKD3D_SHADER_META_FLAG_USES_RASTERIZER_ORDERED_VIEWS |
++                VKD3D_SHADER_META_FLAG_USES_DEPTH_STENCIL_WRITE | VKD3D_SHADER_META_FLAG_USES_STENCIL_EXPORT |
++                VKD3D_SHADER_META_FLAG_REPLACED | VKD3D_SHADER_META_FLAG_FORCE_GRAPHICS_BARRIER_BEFORE_RENDER_PASS)))
++            return false;
++    }
++    return true;
++}
++
+ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_list *list,
+         enum vkd3d_pipeline_type pipeline_type)
+ {
+@@ -6360,6 +6389,15 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
+         d3d12_command_list_end_current_render_pass(list, false);
+     }
+
++    /* 前面有不適合合併的繪製就保留下一次 OM 邊界。若已合併，先結束再切到這種管線。 */
++    if (list->device->squark_om_reuse && (list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE)
++            && !squark_om_safe_pipeline(list->state))
++    {
++        list->squark_om_blocked = true;
++        if (list->squark_om_reused)
++            d3d12_command_list_end_current_render_pass(list, false);
++    }
++
+     /* We can't change pipelines while transform feedback is active, so end the render pass here if necessary. */
+     if (list->command_buffer_pipeline != vk_pipeline && list->xfb_buffer_count)
+         d3d12_command_list_end_current_render_pass(list, true);
+@@ -7332,6 +7370,8 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
+     d3d12_command_list_debug_mark_begin_region(list, "RenderPass");
+     VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &list->rendering_info.info));
+
++    list->squark_om_blocked = !list->device->squark_om_reuse || !squark_om_safe_pipeline(list->state);
++    list->squark_om_reused = false;
+     list->rendering_info.state_flags |= VKD3D_RENDERING_ACTIVE;
+     list->rendering_info.state_flags &= ~VKD3D_RENDERING_SUSPENDED;
+
+@@ -12417,6 +12457,57 @@ static void d3d12_command_list_invalidate_ds_state(struct d3d12_command_list *li
+     }
+ }
+
++/* 描述元的儲存位置可以重用，必須逐欄比對上一次綁定時複製的內容。
++ * view 是不可變的，包含格式、mip、陣列切片與平面。 */
++static bool squark_om_same_view(const struct d3d12_rtv_desc *a, const struct d3d12_rtv_desc *b)
++{
++    return a && a->resource && a->view && a->resource == b->resource && a->view == b->view &&
++            a->format == b->format && a->plane_write_enable == b->plane_write_enable &&
++            a->width == b->width && a->height == b->height && a->layer_count == b->layer_count &&
++            a->sample_count == b->sample_count && a->sample_count == VK_SAMPLE_COUNT_1_BIT;
++}
++
++static bool squark_om_can_reuse(const struct d3d12_command_list *list, UINT count,
++        const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE *dsv)
++{
++    const struct d3d12_rtv_desc *base;
++    unsigned int i;
++
++    if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE) ||
++            (list->rendering_info.state_flags & VKD3D_RENDERING_SUSPENDED) ||
++            list->is_inside_render_pass || !list->is_valid || !list->current_pipeline ||
++            list->current_pipeline != list->command_buffer_pipeline ||
++            !count || count > ARRAY_SIZE(list->rtvs) || !rtvs ||
++            count != list->rendering_info.info.colorAttachmentCount ||
++            list->rendering_info.rtv_mask != (1u << count) - 1 ||
++            list->active_queries_count || list->pending_queries_count || list->query_resolve_count ||
++            list->wbi_batch.batch_len ||
++            list->transfer_batch.batch_len || list->rtas_batch.build_info_count ||
++            list->rtv_resolve_count || list->xfb_buffer_count || list->predication.va ||
++            list->vrs_image || list->debug_capture)
++        return false;
++
++    if (list->squark_om_blocked || !squark_om_safe_pipeline(list->state))
++    {
++        SQUARK_CENSUS(OM_UNSAFE_PIPELINE, 1);
++        return false;
++    }
++
++    if (dsv ? !squark_om_same_view(d3d12_rtv_desc_from_cpu_handle(*dsv), &list->dsv) : list->dsv.resource != NULL)
++        return false;
++
++    if (!(base = d3d12_rtv_desc_from_cpu_handle(*rtvs)))
++        return false;
++
++    for (i = 0; i < count; ++i)
++        if (!squark_om_same_view(single ? base + i : d3d12_rtv_desc_from_cpu_handle(rtvs[i]), &list->rtvs[i]))
++            return false;
++    for (; i < ARRAY_SIZE(list->rtvs); ++i)
++        if (list->rtvs[i].resource)
++            return false;
++    return true;
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(d3d12_command_list_iface *iface,
+         UINT render_target_descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE *render_target_descriptors,
+         BOOL single_descriptor_handle, const D3D12_CPU_DESCRIPTOR_HANDLE *depth_stencil_descriptor)
+@@ -12436,6 +12527,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(d3d12_comman
+     if (list->is_inside_render_pass)
+         d3d12_command_list_mark_as_invalid(list, "OMSetRenderTargets called within a render pass.\n");
+
++    if (list->device->squark_om_reuse && squark_om_can_reuse(list, render_target_descriptor_count,
++            render_target_descriptors, single_descriptor_handle, depth_stencil_descriptor))
++    {
++        list->squark_om_reused = true;
++        SQUARK_CENSUS(OM_REUSED, 1);
++        return;
++    }
++
+     d3d12_command_list_invalidate_rendering_info(list);
+     d3d12_command_list_end_current_render_pass(list, false);
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 9ffc4848..59702a1a 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9986,6 +9986,15 @@ static void d3d12_device_reserve_internal_sparse_queue(struct d3d12_device *devi
+     }
+ }
+
++static bool vkd3d_squark_om_enabled(void)
++{
++    char app[VKD3D_PATH_MAX], option[16];
++
++    if (vkd3d_get_env_var("VKD3D_SQUARK_OM_REUSE", option, sizeof(option)))
++        return !strcmp(option, "1");
++    return vkd3d_get_program_name(app) && !ascii_strcasecmp(app, "FlightSimulator2024.exe");
++}
++
+ static HRESULT d3d12_device_init(struct d3d12_device *device,
+         struct vkd3d_instance *instance, const struct vkd3d_device_create_info *create_info)
+ {
+@@ -10009,6 +10018,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+     device->vk_info.extension_count = 0;
+     device->vk_info.extension_names = NULL;
+
++    device->squark_om_reuse = vkd3d_squark_om_enabled();
+     device->adapter_luid = create_info->adapter_luid;
+     device->removed_reason = S_OK;
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 2f6a4f56..066f1740 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3105,6 +3105,8 @@ struct d3d12_command_list
+     VkPipeline command_buffer_pipeline;
+
+     struct vkd3d_rendering_info rendering_info;
++    bool squark_om_blocked;
++    bool squark_om_reused;
+     struct vkd3d_dynamic_state dynamic_state;
+     struct vkd3d_pipeline_bindings graphics_bindings;
+     struct vkd3d_pipeline_bindings compute_bindings;
+@@ -5324,6 +5326,7 @@ struct d3d12_device
+     uint32_t unique_queue_mask;
+
+     struct vkd3d_instance *vkd3d_instance;
++    bool squark_om_reuse;
+
+     IUnknown *parent;
+     LUID adapter_luid;
+@@ -6694,7 +6697,7 @@ static inline void vkd3d_mapped_memory_range_align(const struct d3d12_device *de
+     X(MAKE_RESIDENT) X(ENQUEUE_MAKE_RESIDENT) X(EVICT) X(SET_RESIDENCY_PRIORITY) \
+     X(CREATE_SHARED_HANDLE) X(OPEN_SHARED_HANDLE) \
+     X(CREATE_SWAPCHAIN) X(SWAPCHAIN_CHANGE_PROPERTIES) X(SET_FRAME_LATENCY) X(GET_FRAME_LATENCY_EVENT) \
+-    X(CHECK_FEATURE_SUPPORT)
++    X(CHECK_FEATURE_SUPPORT) X(OM_REUSED) X(OM_UNSAFE_PIPELINE)
+
+ enum squark_census_counter
+ {
