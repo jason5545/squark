@@ -1,0 +1,147 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index ce5a1de..cd1e210 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -227,6 +227,10 @@ end_recording(struct kk_cmd_buffer *cmd)
+    if (cmd->vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
+       return;
+
++   if (KK_DEBUG(CBS) && cmd->state.root_uploads)
++      mesa_logi("kk: root uploads=%u short=%u skipped-binds=%u",
++                cmd->state.root_uploads, cmd->state.short_roots,
++                cmd->state.root_binds_skipped);
+    kk_cmd_note_storage(cmd, "end-recording", true);
+    cs_end(cmd);
+    kk_cmd_flush_ts_resolves(cmd);
+@@ -802,6 +806,12 @@ cs_end(struct kk_cmd_buffer *cmd)
+ void
+ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
+ {
++   /* The table is shared by graphics and compute. Helpers that temporarily
++    * borrow slot 0 (precomp and batched tessellation) always restore it. */
++   if (cmd->state.root_addr == addr && kk_cmd_buffer_device(cmd)->compact_roots) {
++      cmd->state.root_binds_skipped++;
++      return;
++   }
+    mtl_set_address(cmd->argument_table, addr, 0u);
+    cmd->state.root_addr = addr;
+ }
+@@ -950,6 +960,7 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
+             vk_to_kk_descriptor_set_layout(pipeline_layout->set_layouts[s]);
+
+          if (set != NULL && set_layout->vk.dynamic_descriptor_count > 0) {
++            desc->has_dynamic_buffers = true;
+             for (uint32_t j = 0; j < set_layout->vk.dynamic_descriptor_count;
+                  j++) {
+                struct kk_buffer_address addr = set->dynamic_buffers[j];
+@@ -1183,13 +1194,20 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
+ {
+    struct kk_descriptor_state *desc = kk_get_descriptors_state(cmd, bind_point);
+    struct kk_root_descriptor_table *root = &desc->root;
+-   struct kk_ptr root_ptr = kk_pool_alloc(cmd, sizeof(*root), 8u);
++   /* No dynamic descriptors have been bound at this bind point. Leave
++    * the unused array out of the upload, never modify a prior draw's root. */
++   const bool compact =
++      kk_cmd_buffer_device(cmd)->compact_roots && !desc->has_dynamic_buffers;
++   const uint32_t size = compact ? KK_STATIC_ROOT_SIZE : sizeof(*root);
++   struct kk_ptr root_ptr = kk_pool_alloc(cmd, size, 8u);
+    if (unlikely(!root_ptr.gpu))
+       return 0u;
+
+    root->addr = root_ptr.gpu;
+
+-   memcpy(root_ptr.cpu, root, sizeof(*root));
++   memcpy(root_ptr.cpu, root, size);
++   cmd->state.root_uploads++;
++   cmd->state.short_roots += compact;
+    desc->root_dirty = false;
+
+    return root_ptr.gpu;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6c22191..2dccb62 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -55,20 +55,27 @@ struct kk_root_descriptor_table {
+    /* Descriptor set base addresses */
+    uint64_t sets[KK_MAX_SETS];
+
++   /* Never written, so always zero (the state is zeroed when recording
++    * begins): an out-of-bounds uniform buffer load reads here instead of
++    * being conditional (nir_to_msl_options::root_zero_offset). */
++   uint64_t zero[4];
++
+    /* Dynamic buffer bindings */
+    struct kk_buffer_address dynamic_buffers[KK_MAX_DYNAMIC_BUFFERS];
+
+    /* Start index in dynamic_buffers where each set starts */
+    uint8_t set_dynamic_buffer_start[KK_MAX_SETS];
+-
+-   /* Never written, so always zero (the state is zeroed when recording
+-    * begins): an out-of-bounds uniform buffer load reads here instead of
+-    * being conditional (nir_to_msl_options::root_zero_offset). */
+-   uint64_t zero[4];
+ };
+
++/* Even a shader without dynamic bindings can read dynamic_buffers[0].zero
++ * for a device-scope barrier (kk_nir_lower_descriptors.c). Keep it and the
++ * entire zero range used by bounded UBO loads in the short upload. */
++#define KK_STATIC_ROOT_SIZE offsetof(struct kk_root_descriptor_table, dynamic_buffers[1])
++
+ struct kk_descriptor_state {
+    bool root_dirty;
++   /* Sticky until command buffer reset, including across meta operations. */
++   bool has_dynamic_buffers;
+    struct kk_root_descriptor_table root;
+
+    uint32_t set_sizes[KK_MAX_SETS];
+@@ -349,6 +356,7 @@ struct kk_cmd_buffer {
+       /* Address of the binding 0 for when compute dispatches modify it.
+        * We are trying to be nice to ourselves. */
+       uint64_t root_addr;
++      uint32_t root_uploads, short_roots, root_binds_skipped;
+       uint64_t per_draw_addr;
+       /* Only tracks graphics shaders since compute is always bound for now. */
+       uint32_t dirty_shaders;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index b693b24..1f8c4c2 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -391,6 +391,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                     !strcasecmp(app->app_name, "FlightSimulator2024.exe") &&
+                     !strcmp(app->engine_name, "vkd3d");
+    dev->batch_tess = debug_get_bool_option("SQUARK_KK_TESS_BATCH", simulator);
++   dev->compact_roots = debug_get_bool_option("SQUARK_KK_COMPACT_ROOT", false);
+
+    dev->vk.shader_ops = &kk_device_shader_ops;
+    dev->mtl_handle = pdev->mtl_dev_handle;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index e574ec1..cafaf14 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -141,8 +141,9 @@ struct kk_device {
+    util_once_flag heap_init_once;
+    bool timing_enabled;
+    uint64_t timing_frequency;
+    bool batch_tess;
++   bool compact_roots;
+    util_once_flag tess_heap_once;
+    struct kk_bo *tess_heap;
+
+    /* Sampler min/max reduction emulation before Apple10 (kk_shader.c): a
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index de4839f..ecfd585 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1045,9 +1045,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    _mesa_blake3_init(&blake3_ctx);
+
+    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                        sizeof(instance->driver_build_sha));
+-   const uint32_t cache_format_version = 2;
++   /* Root zero range now precedes the dynamic buffers. Cached MSL embeds
++    * these offsets, including for devices using full-sized uploads. */
++   const uint32_t cache_format_version = 3;
+    _mesa_blake3_update(&blake3_ctx, &cache_format_version,
+                        sizeof(cache_format_version));
+
+    /* The MSL a shader translates to depends on the GPU family, the MSL

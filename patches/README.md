@@ -48,6 +48,7 @@
 | `0019-…batch-direct-triangle-tessellation` | 把多筆曲面細分的前置計算分成五個階段，沿用 steamac 0044 的 `pre_gfx`。只在 vkd3d 回報的程式名稱為 `FlightSimulator2024.exe` 時預設開啟。重播程式要設 `SQUARK_KK_TESS_BATCH=1`。 |
 | `0020-…opt-in-dispatch-timestamps` | 選用的 Metal 命令緩衝區與逐筆 Dispatch 計時。預設關閉，搭配 `tools/kk-build/dispatch-times.py`。 |
 | `0021-…descriptor-host-mapping` | 搭配 vkd3d-proton 0006，讓 CPU 直接存取可逐位元組複製的描述元。預設關閉。 |
+| `0022-…compact-root-uploads` | `SQUARK_KK_COMPACT_ROOT=1` 開啟較短的根描述表上傳，並省去重複綁定相同位址。預設關閉。 |
 
 ### 0019 的適用範圍與驗證
 
@@ -74,6 +75,14 @@ Metal 只對「透過帶 `raster_order_group` 屬性的參數」做的存取保�
 - 只處理 CBV／SRV／UAV 資源。若整組中有取樣器、動態緩衝區、未列明型別的可變描述元或其他不在名單上的項目，KK 不提供直接複製。這能保留 min/max 取樣器計數和動態緩衝區狀態。vkd3d 繼續維護原本的位址、範圍與檢視資訊。
 - CPU 驗證用 `python3 tools/d3d-build/test-host-copy.py <已編譯的 Mesa build 目錄>`，可加 `--vkd3d <原始碼目錄>`。使用 KK 原始碼與 vkd3d 的複製函式，模擬裝置及 heap，用 ASan／UBSan 比對完整結果。另加 `--capture <GFXReconstruct JSONL> --bench` 可取出擷取初始化後的單筆資源複製索引，使用合成的 64 位元組內容，將索引套在一組來源和目的記憶體，另編最佳化版本量 CPU 時間。這項測試不經 Wine、FEX 或 Metal。
 - 實際驗證要先用搭配的 DLL 與驅動程式，在隔離環境比較開關兩組的畫面與 CPU 時間。開 `VKD3D_SQUARK_CENSUS=1` 檢查 `HOST_COPY_SETS`（成功取得位址的組數）、`HOST_COPY_SLOTS`（直接複製的底層描述元個數）和 `COPY_UPDATE_CALLS`（複製仍需呼叫 Vulkan 的次數）。多組可以共用一次 Vulkan 呼叫。計時時關閉普查。換 DLL 後要用同一批未剝除符號的映像重建 FEX 的 FPCR 名單。
+
+### 0022 的根描述表上傳
+
+每次上傳都配置獨立空間，保留前面各筆繪製與曲面細分批次的資料。開啟後，圖形與運算分開記錄是否曾綁定動態緩衝區。尚未綁定時只複製前 1,232 位元組，該綁定點一旦用過動態緩衝區，就複製完整的 2,272 位元組，直到命令緩衝區重設。Metal 參數表的第 0 格已經是同一個位址時，省去重複設定。新增會暫借這一格的程式碼時，結束前須還原 `cmd->state.root_addr`。
+
+零值區移到動態緩衝區之前，短表仍包含越界讀取用的 32 個零位元組和記憶體屏障會讀的 `dynamic_buffers[0].zero`。**開關兩組共用新的欄位位置**。快取格式升到 3，避免載入仍使用舊偏移的著色器。首次使用這版時需要重建快取。
+
+`python3 tools/kk-build/test-compact-root.py <已建置的 Mesa build 目錄>` 直接編入 KK 上傳函式，在 CPU 上用模擬的記憶體和參數表比對開關兩組，另以最佳化版本交錯計時。開啟後的中位數須較低，且須贏過半數的配對。實際重播時另用 `MESA_KK_DEBUG=cbs` 查 `root uploads`、`short` 和 `skipped-binds`，計時時關閉診斷。驗證畫面要同時和改版前比對，單比開關兩組無法排除欄位移動造成的問題。
 
 ## sdl/
 
