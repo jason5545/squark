@@ -94,6 +94,25 @@ VKD3D_SQUARK_RT_NOCAST=1 VKD3D_CONFIG=no_staggered_submit CX_GRAPHICS_BACKEND=vk
 
 DXVK 和 vkd3d-proton 跟模擬器在同一個行程裡。編成 ARM64EC 之後模擬器照樣當 x64 DLL 載入，裡面的程式碼直接跑原生 ARM64，D3D 轉 Vulkan 這一步不用再跟模擬器一起在 FEX 裡模擬。離線測試（`tools/d3d-bench/`）：D3D12 錄每次 draw 的時間少約 7–16%，第一次建 PSO 快很多（8 條執行緒同時建 96 個：x64 0.6–1 秒、ARM64EC 0.03 秒）；代價是每次呼叫都要跨一次 x64／ARM64EC 的邊界，D3D11 這種一次只做一點事的呼叫反而慢（約 50 → 190 ns）。11/3 模擬器在 Hadron 上用的就是 ARM64EC 這組，主選單和駕駛艙都畫得正常；跟 x64 版在模擬器裡的 FPS 還沒比過。
 
+### ARM64 D3DMetal 與 MetalFX（選用）
+
+`wine-11.21-highball` 可在本機加入 Apple Game Porting Toolkit 4.0 beta 4 的 ARM64X
+圖形元件。掛載工具包裡的「Evaluation environment for Windows games」磁碟映像檔後，
+把掛載點或其中的 `redist/lib` 路徑放進 `SQUARK_GPTK_ARM64`，再執行
+`tools/hadron/build-runtime.sh`。需搭配 squark-app 的 Wine 0081–0084 和更新後的 Steam 面板。
+Apple 的元件只留在本機。既有的 KK、vkd3d-proton 和 DXVK 一起保留。
+
+在 Steam 的 Squark 面板「圖形」選「D3DMetal (Apple GPTK 4)」時，啟動腳本只為該程式
+設定 `HADRON_GRAPHICS=d3dmetal` 對應的覆蓋層。預設開啟「DLSS → MetalFX」，
+可用 `D3DM_ENABLE_METALFX=0` 關閉。這個選項提供介面，實際使用的升頻模式和補幀
+仍由模擬器設定。改選「vkd3d-proton + KosmicKrisp」就會再走 KK。
+
+D3DMetal 4.0 beta 4 未提供完整的 D3D11 NT 共用材質和 D3D12 彈性格式轉換。
+跨後端重播前，應先比較 `D3D12_FEATURE_D3D12_OPTIONS12`，尤其是
+`RelaxedFormatCastingSupported`。測試用的 `tools/np-gfx/d3d12test.c` 加上 `--hlsl`
+可輸出原始著色器。用 DXC 編成 `<入口名稱>.dxil` 後，以 `--dxil` 執行同一個測試，
+會要求幾何和曲面細分兩項都通過像素讀回。編譯指令見 [build-dxil.bat](tools/np-gfx/build-dxil.bat)。
+
 ## 背景模式（自動化測試用）
 
 開模擬器測試時，模擬器畫面不能出現在使用者的螢幕上，也不能搶走鍵盤焦點，因為使用者同時在用這台 Mac。做法分三層：

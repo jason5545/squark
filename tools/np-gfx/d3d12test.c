@@ -9,6 +9,8 @@
  *     colour means the stage did not run (or ran wrong), not just that the pipeline was accepted.
  *     Shaders are compiled at run time with d3dcompiler_47.dll (SM 5.0); a stage the compiler refuses is SKIPped.
  *
+ * --hlsl writes the same test source for DXC. --dxil reads <entry>.dxil (SM 6) from
+ * the working directory and requires both shader tests to run.
  * Build: build.sh (llvm-mingw, x86_64-w64-mingw32).
  */
 #define COBJMACROS
@@ -52,9 +54,18 @@ static const char *hlsl =
 typedef HRESULT(WINAPI *compile_fn)(const void *, SIZE_T, const char *, const D3D_SHADER_MACRO *, ID3DInclude *,
                                      const char *, const char *, UINT, UINT, ID3DBlob **, ID3DBlob **);
 static compile_fn compile;
+static int dxil;
+static HRESULT (WINAPI *read_blob)(const WCHAR *, ID3DBlob **);
 
 static ID3DBlob *cs(const char *entry, const char *target) {
   ID3DBlob *code = NULL, *err = NULL;
+  if (dxil) {
+    WCHAR path[64];
+    swprintf(path, 64, L"%hs.dxil", entry);
+    HRESULT hr = read_blob(path, &code);
+    if (FAILED(hr)) printf("  Read %ls failed: 0x%08lx\n", path, hr);
+    return SUCCEEDED(hr) ? code : NULL;
+  }
   HRESULT hr = compile(hlsl, strlen(hlsl), "t.hlsl", NULL, NULL, entry, target, 0, 0, &code, &err);
   if (FAILED(hr)) {
     printf("  D3DCompile(%s, %s) = 0x%08lx %s\n", entry, target, hr,
@@ -127,7 +138,10 @@ static ID3D12PipelineState *pso(ID3D12RootSignature *rs, ID3DBlob *vs, ID3DBlob 
   return SUCCEEDED(hr) ? p : NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--hlsl")) return fputs(hlsl, stdout) < 0;
+  dxil = argc == 2 && !strcmp(argv[1], "--dxil");
+  if (argc > 1 && !dxil) return 2;
   setvbuf(stdout, NULL, _IONBF, 0);
   int fail = 0;
   HRESULT hr;
@@ -166,6 +180,11 @@ int main(void) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {0};
   ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7));
   printf("raytracing tier %d mesh shader tier %d\n", o5.RaytracingTier, o7.MeshShaderTier);
+
+  D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12 = {0};
+  hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof(o12));
+  printf("enhanced barriers %d relaxed format casting %d (hr 0x%08lx)\n",
+         o12.EnhancedBarriersSupported, o12.RelaxedFormatCastingSupported, hr);
 
   D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
   ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&queue);
@@ -227,7 +246,8 @@ int main(void) {
   printf("d3dcompiler_47.dll: %s\n", kind("d3dcompiler_47.dll"));
   ID3D12PipelineState *pso_gs = NULL, *pso_ts = NULL;
   ID3D12RootSignature *rs = NULL;
-  if (compile) {
+  if (dxil && dc) read_blob = (void *)GetProcAddress(dc, "D3DReadFileToBlob");
+  if (dxil ? read_blob != NULL : compile != NULL) {
     D3D12_ROOT_SIGNATURE_DESC rsd = {0};
     ID3DBlob *rsb, *rse;
     D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse);
@@ -312,6 +332,7 @@ int main(void) {
   printf("presents ok %d/%d in %lu ms\n", presents_ok, nframes, ms);
   printf("GS test: %s\n", gs_result < 0 ? "SKIP" : gs_result ? "PASS" : "FAIL");
   printf("tessellation test: %s\n", ts_result < 0 ? "SKIP" : ts_result ? "PASS" : "FAIL");
+  if (dxil && (gs_result != 1 || ts_result != 1)) fail = 1;
   if (presents_ok != nframes || gs_result == 0 || ts_result == 0) fail = 1;
   HRESULT removed = ID3D12Device_GetDeviceRemovedReason(dev);
   printf("device removed reason 0x%08lx\n", removed);
