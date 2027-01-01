@@ -8,15 +8,19 @@ work=${2:-$(mktemp -d "${TMPDIR:-/tmp}/lowread.XXXXXX")}
 repo=$(cd "$here/../.." && pwd)
 test -x "$here/build/lowread.exe" || "$here/build.sh" >/dev/null
 mkdir -p "$work"
+work=$(cd "$work" && pwd)
 cd "$repo"
 fail=0
 for mode in default diag read6; do
-    out="$work/$mode"; rm -rf "$out" "$work/pfx-$mode"
+    out="$work/$mode"
+    mkdir "$out" "$work/pfx-$mode"
     WINEDEBUG=err+all TMO=60 tools/hadron/run.sh "$rt" "$work/pfx-$mode" "$out" "$here/build/lowread.exe" "$mode"
     perl -pi -e 's/\r$//' "$out/stdout.txt" "$out/stderr.txt" "$out/run.txt"
     err="$out/stderr.txt"
     echo "== $mode: $(grep '^mode=' "$out/stdout.txt") lines=$(grep -c 'squark-first' "$err" || true)"
     grep -q '^exit=0 ' "$out/run.txt" || fail=1
+    case "$mode" in default) expected=4 ;; diag) expected=30 ;; read6) expected=1 ;; esac
+    grep -qx "mode=$mode handled=$expected" "$out/stdout.txt" || fail=1
     python3 - "$mode" "$err" <<'PY' || fail=1
 import sys, re
 mode, path = sys.argv[1], sys.argv[2]

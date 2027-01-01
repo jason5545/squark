@@ -95,6 +95,7 @@ static void setup_chain(ID3D12Device *dev, ID3D12CommandQueue *queue) {
 static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *srctex) {
     static char ps_samp[512];
     ID3D12CommandQueue *q_exec = sample_q ? sample_q : q;
+    ID3D12Fence *sample_done = NULL;
     D3D12_HEAP_PROPERTIES rbk = {D3D12_HEAP_TYPE_READBACK};
     D3D12_DESCRIPTOR_HEAP_DESC sh = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -180,6 +181,8 @@ static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *s
     CK(ID3D12Device_CreateGraphicsPipelineState(dev, &pd, &IID_ID3D12PipelineState, (void **)&pso));
     if (!chain)
         setup_chain(dev, q);
+    if (sample_q)
+        CK(ID3D12Device_CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&sample_done));
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
         DispatchMessageW(&msg);
@@ -262,9 +265,19 @@ static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *s
         CK(ID3D12GraphicsCommandList_Close(cl));
 
         ID3D12CommandQueue_ExecuteCommandLists(q_exec, 1, (ID3D12CommandList **)&cl);
+        if (sample_done) {
+            // Present is ordered on q, not q_exec. Hand off the back buffer
+            // without synchronizing the independent D3D11 video producer.
+            CK(ID3D12CommandQueue_Signal(q_exec, sample_done, frame_id));
+            CK(ID3D12CommandQueue_Wait(q, sample_done, frame_id));
+        }
         CK(IDXGISwapChain3_Present(chain, 0, 0));
-        if (wait_queue(dev, q_exec))
+        if (wait_queue(dev, q))
             exit(6);
+        if (sample_done && ID3D12Fence_GetCompletedValue(sample_done) < (UINT64)frame_id) {
+            LOG("FAIL present queue completed before sample %d\n", frame_id);
+            exit(6);
+        }
 
         CK(ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
         int peak = 0, pink = 0;
@@ -299,6 +312,8 @@ static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *s
             changes++;
         last = bright;
     }
+    if (sample_done)
+        ID3D12Fence_Release(sample_done);
     ID3D12Resource_Release(rb);
     ID3D12GraphicsCommandList_Release(cl);
     ID3D12CommandAllocator_Release(ca);
@@ -433,6 +448,8 @@ static int run_engine(const WCHAR *file) {
     InterlockedExchange(&gstop, 1);
     if (!worker || WaitForSingleObject(worker, 10000) != WAIT_OBJECT_0)
         return 7;
+    if (sample_q)
+        ID3D12CommandQueue_Release(sample_q);
     IMFMediaEngine_Shutdown(engine);
     IMFMediaEngine_Release(engine);
     SysFreeString(url);

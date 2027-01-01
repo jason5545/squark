@@ -11,11 +11,13 @@ repo=$(cd "$here/../.." && pwd)
 dylib="$here/build/mapjit_double.dylib"
 test -f "$dylib" && test -x "$here/build/mapjit_test.exe" || "$here/build.sh" >/dev/null
 mkdir -p "$work"
+work=$(cd "$work" && pwd)
 cd "$repo"
 fail=0
 for mode in ok fallback both; do
-    out="$work/$mode"; rm -rf "$out" "$work/pfx-$mode" "$work/mmap-$mode.log"
-    : > "$work/mmap-$mode.log"
+    out="$work/$mode"
+    mkdir "$out" "$work/pfx-$mode"
+    (set -C; : > "$work/mmap-$mode.log")
     mode_env=ok; [ "$mode" = fallback ] && mode_env=wrong; [ "$mode" = both ] && mode_env=both
     HB_FEX_MAPJIT=1 SQ_TEST_MAPJIT_SIZE=0x30000 SQ_TEST_MAPJIT_MODE="$mode_env" \
         SQ_TEST_MMAP_LOG="$work/mmap-$mode.log" WINEDEBUG=err+all TMO=60 \

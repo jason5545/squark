@@ -12,9 +12,10 @@ repo=$(cd "$here/../.." && pwd)
 dylib="$here/build/mapjit_double.dylib"
 test -f "$dylib" || "$here/build.sh" >/dev/null
 test -x "$here/build/wxrange.exe" || "$here/build.sh" >/dev/null
-mkdir -p "$work/out"
-rm -rf "$work/out" "$work/pfx" "$work/mprotect.log"
-: > "$work/mprotect.log"
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+mkdir "$work/out" "$work/pfx"
+(set -C; : > "$work/mprotect.log")
 cd "$repo"
 SQ_TEST_MPROTECT_LOG="$work/mprotect.log" WINEDEBUG=+virtual TMO=60 \
     bash "$here/run-double.sh" "$rt" "$work/pfx" "$work/out" "$here/build/wxrange.exe" "$dylib"

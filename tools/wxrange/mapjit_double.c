@@ -40,7 +40,7 @@ static void append_hex(char *buf, int *pos, int cap, uint64_t v)
 {
     static const char digits[] = "0123456789abcdef";
     int i;
-    for (i = 0; i < 16; i++) if (v >> (60 - 4 * i)) break;
+    for (i = 0; i < 15; i++) if (v >> (60 - 4 * i)) break;
     for (; i < 16 && *pos + 1 < cap; i++) buf[(*pos)++] = digits[(v >> (60 - 4 * i)) & 15];
     buf[*pos] = 0;
 }
