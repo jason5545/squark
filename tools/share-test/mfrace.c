@@ -38,6 +38,7 @@ static DWORD t0;
     } while (0)
 
 static UINT W = 1920, H = 1200;
+static ID3D12CommandQueue *sample_q;
 static pD3DCompile compile;
 static ID3DBlob *build(const char *src, const char *target) {
     ID3DBlob *code = NULL, *err = NULL;
@@ -93,6 +94,7 @@ static void setup_chain(ID3D12Device *dev, ID3D12CommandQueue *queue) {
 }
 static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *srctex) {
     static char ps_samp[512];
+    ID3D12CommandQueue *q_exec = sample_q ? sample_q : q;
     D3D12_HEAP_PROPERTIES rbk = {D3D12_HEAP_TYPE_READBACK};
     D3D12_DESCRIPTOR_HEAP_DESC sh = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -259,9 +261,9 @@ static int ps_sample(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12Resource *s
         ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
         CK(ID3D12GraphicsCommandList_Close(cl));
 
-        ID3D12CommandQueue_ExecuteCommandLists(q, 1, (ID3D12CommandList **)&cl);
+        ID3D12CommandQueue_ExecuteCommandLists(q_exec, 1, (ID3D12CommandList **)&cl);
         CK(IDXGISwapChain3_Present(chain, 0, 0));
-        if (wait_queue(dev, q))
+        if (wait_queue(dev, q_exec))
             exit(6);
 
         CK(ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
@@ -407,6 +409,13 @@ static int run_engine(const WCHAR *file) {
     CK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev12));
     CK(ID3D12Device_OpenSharedHandle(dev12, h, &IID_ID3D12Resource, (void **)&tex12));
     CK(ID3D12Device_CreateCommandQueue(dev12, &qd, &IID_ID3D12CommandQueue, (void **)&q));
+    {
+        const char *dual = getenv("MF_DUAL_QUEUE");
+        if (dual && dual[0] == '1') {
+            CK(ID3D12Device_CreateCommandQueue(dev12, &qd, &IID_ID3D12CommandQueue, (void **)&sample_q));
+            LOG("dual queue: sampling on a separate DIRECT queue\n");
+        }
+    }
     CK(IMFMediaEngine_Play(engine));
     SetRect(&rect, 0, 0, w, hgt);
     play_start = GetTickCount();
@@ -439,6 +448,10 @@ int wmain(int argc, WCHAR **argv) {
     if (maxWrites <= 0 || repeats <= 0 || repeats > 64)
         return 2;
     t0 = GetTickCount();
+    {
+        const char *marker = getenv("MF_LOAD_MARKER");
+        if (marker && marker[0] && !LoadLibraryA(marker)) return 9;
+    }
     CK(CoInitializeEx(NULL, COINIT_MULTITHREADED));
     HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
     if (!compiler || !(compile = (pD3DCompile)(void *)GetProcAddress(compiler, "D3DCompile")))
